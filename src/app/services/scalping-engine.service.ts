@@ -20,6 +20,14 @@ import {
   StrategySignal,
 } from '../models/trading.models';
 import {FirebaseTradingService} from './firebase-trading.service';
+import {
+  analyzeClientNewsHeadline,
+  buildClientChartCandles,
+  buildClientMarketFeed,
+  buildClientNewsFeed,
+  getClientIstSessionInfo,
+  synthesizeClientAdaptiveStrategy,
+} from './client-market-fallback';
 
 @Injectable({providedIn: 'root'})
 export class ScalpingEngineService {
@@ -30,18 +38,7 @@ export class ScalpingEngineService {
 
   readonly quotes = signal<MarketQuote[]>([]);
   readonly benchmarks = signal<IndexBenchmark[]>([]);
-  readonly session = signal<MarketSessionInfo>({
-    isOpen: false,
-    istTime: '--:--:-- IST',
-    tradeDate: new Date().toISOString().slice(0, 10),
-    weekdayName: 'Tue',
-    isNiftyExpiryDay: false,
-    isSensexExpiryDay: false,
-    isMonthlyNseExpiry: false,
-    activeExpiryIndices: [],
-    niftyAtmStrike: 24600,
-    sessionLabel: 'Connecting to NSE/BSE feed...',
-  });
+  readonly session = signal<MarketSessionInfo>(getClientIstSessionInfo());
   readonly liveTickPrices = signal<Record<string, number>>({});
   readonly lastFetchedAt = signal<string | null>(null);
   readonly loadingFeed = signal<boolean>(false);
@@ -386,6 +383,10 @@ export class ScalpingEngineService {
   constructor() {
     if (this.isBrowser) {
       this.restoreLocalState();
+      this.applyMarketFeed(buildClientMarketFeed());
+      const fallbackNews = buildClientNewsFeed();
+      this.marketNews.set(fallbackNews.news);
+      this.marketNewsBias.set(fallbackNews.marketBias);
       void this.refreshMarketFeed();
       void this.refreshMarketNews();
       void this.refreshBrokerStatus();
@@ -542,11 +543,19 @@ export class ScalpingEngineService {
           aiPowered: boolean;
         }>('/api/market/news'),
       );
-      this.marketNews.set(resp.news ?? []);
-      this.marketNewsBias.set(resp.marketBias ?? 'NEUTRAL');
-      this.newsAiPowered.set(Boolean(resp.aiPowered));
+      if (Array.isArray(resp?.news) && resp.news.length > 0) {
+        this.marketNews.set(resp.news);
+        this.marketNewsBias.set(resp.marketBias ?? 'NEUTRAL');
+        this.newsAiPowered.set(Boolean(resp.aiPowered));
+      } else {
+        throw new Error('Static hosting fallback');
+      }
     } catch {
-      // Retain existing news feed if request fails
+      if (this.marketNews().length === 0) {
+        const fbNews = buildClientNewsFeed();
+        this.marketNews.set(fbNews.news);
+        this.marketNewsBias.set(fbNews.marketBias);
+      }
     } finally {
       this.loadingNews.set(false);
     }
@@ -557,23 +566,34 @@ export class ScalpingEngineService {
     if (clean.length < 5 || this.analyzingCustomNews()) return;
     this.analyzingCustomNews.set(true);
     try {
-      const resp = await firstValueFrom(
-        this.http.post<{item: MarketNewsItem; aiPowered: boolean}>('/api/market/analyze-news', {
-          headline: clean,
-        }),
-      );
-      if (resp.item) {
-        this.marketNews.update((prev) => [resp.item, ...prev].slice(0, 10));
-        if (resp.aiPowered) this.newsAiPowered.set(true);
-        this.lastBotActionMessage.set(
-          `News Analyzed (${resp.item.sentiment} · ${resp.item.confidence}%): ${resp.item.impactSummary}`,
+      let item: MarketNewsItem | null = null;
+      let aiPowered = false;
+      try {
+        const resp = await firstValueFrom(
+          this.http.post<{item: MarketNewsItem; aiPowered: boolean}>('/api/market/analyze-news', {
+            headline: clean,
+          }),
         );
-        if (executeIfActionable && resp.item.tradeAction !== 'HOLD') {
-          await this.executeNewsCatalystTrade(resp.item);
+        if (resp?.item?.title) {
+          item = resp.item;
+          aiPowered = Boolean(resp.aiPowered);
         }
+      } catch {
+        // Fallback to client analyzer when hosted statically without Express /api
       }
-    } catch {
-      this.lastBotActionMessage.set('Could not analyze headline right now. Please try again.');
+
+      if (!item) {
+        item = analyzeClientNewsHeadline(clean, 'Breaking News Paper Desk');
+      }
+
+      this.marketNews.update((prev) => [item, ...prev].slice(0, 10));
+      if (aiPowered) this.newsAiPowered.set(true);
+      this.lastBotActionMessage.set(
+        `News Analyzed (${item.sentiment} · ${item.confidence}%): ${item.impactSummary}`,
+      );
+      if (executeIfActionable && item.tradeAction !== 'HOLD') {
+        await this.executeNewsCatalystTrade(item);
+      }
     } finally {
       this.analyzingCustomNews.set(false);
     }
@@ -642,31 +662,39 @@ export class ScalpingEngineService {
         .map((b) => `${b.label} ${b.changePct >= 0 ? '+' : ''}${b.changePct}%`)
         .join(', ');
 
-      const resp = await firstValueFrom(
-        this.http.post<{strategy: AdaptiveStrategy}>('/api/ai/evolve-strategy', {
-          regime,
-          failedStrategyId: failedId,
-          failedStrategyName: failedName,
-          failureCount: health?.consecutiveSls ?? 2,
-          winRatePct: health?.winRatePct ?? this.winRatePct(),
-          marketSummary: benchSummary || 'NSE/BSE intraday session',
-          activeNewsBias: this.marketNewsBias(),
-        }),
-      );
-
-      if (resp.strategy) {
-        this.activeAdaptiveStrategy.set(resp.strategy);
-        this.evolvedStrategies.update((prev) => [resp.strategy, ...prev].slice(0, 8));
-        this.persistAdaptiveStrategies();
-        this.lastEvolutionEvent.set(
-          `Evolved "${resp.strategy.name}" for ${this.marketRegimeLabel()}: ${resp.strategy.createdReason}`,
+      let evolved: AdaptiveStrategy | null = null;
+      try {
+        const resp = await firstValueFrom(
+          this.http.post<{strategy: AdaptiveStrategy}>('/api/ai/evolve-strategy', {
+            regime,
+            failedStrategyId: failedId,
+            failedStrategyName: failedName,
+            failureCount: health?.consecutiveSls ?? 2,
+            winRatePct: health?.winRatePct ?? this.winRatePct(),
+            marketSummary: benchSummary || 'NSE/BSE intraday session',
+            activeNewsBias: this.marketNewsBias(),
+          }),
         );
-        this.lastBotActionMessage.set(
-          `Strategy Auto-Evolved -> ${resp.strategy.name} (${this.marketRegimeLabel()}). Applied immediately to next scan.`,
-        );
+        if (resp?.strategy?.name) {
+          evolved = resp.strategy;
+        }
+      } catch {
+        // Fallback to local regime-adaptive strategy synthesizer on static hosting
       }
-    } catch {
-      this.lastBotActionMessage.set('Strategy evolution request failed — retaining active rules.');
+
+      if (!evolved) {
+        evolved = synthesizeClientAdaptiveStrategy({regime, failedStrategyName: failedName});
+      }
+
+      this.activeAdaptiveStrategy.set(evolved);
+      this.evolvedStrategies.update((prev) => [evolved, ...prev].slice(0, 8));
+      this.persistAdaptiveStrategies();
+      this.lastEvolutionEvent.set(
+        `Evolved "${evolved.name}" for ${this.marketRegimeLabel()}: ${evolved.createdReason}`,
+      );
+      this.lastBotActionMessage.set(
+        `Strategy Auto-Evolved -> ${evolved.name} (${this.marketRegimeLabel()}). Applied immediately to next scan.`,
+      );
     } finally {
       this.evolvingStrategy.set(false);
     }
@@ -783,24 +811,39 @@ export class ScalpingEngineService {
     return base;
   }
 
+  private applyMarketFeed(data: MarketFeedResponse): void {
+    this.session.set(data.session);
+    this.benchmarks.set(data.benchmarks);
+    this.quotes.set(data.quotes);
+    this.lastFetchedAt.set(data.fetchedAt);
+
+    const priceMap: Record<string, number> = {...this.liveTickPrices()};
+    for (const q of data.quotes) {
+      if (priceMap[q.symbol] === undefined) {
+        priceMap[q.symbol] = q.price;
+      }
+    }
+    this.liveTickPrices.set(priceMap);
+  }
+
   async refreshMarketFeed(): Promise<void> {
     if (this.loadingFeed()) return;
     this.loadingFeed.set(true);
     this.feedError.set(null);
     try {
       const data = await firstValueFrom(this.http.get<MarketFeedResponse>('/api/market/quotes'));
-      this.session.set(data.session);
-      this.benchmarks.set(data.benchmarks);
-      this.quotes.set(data.quotes);
-      this.lastFetchedAt.set(data.fetchedAt);
-
-      const priceMap: Record<string, number> = {...this.liveTickPrices()};
-      for (const q of data.quotes) {
-        priceMap[q.symbol] = q.price;
+      if (Array.isArray(data?.quotes) && data.quotes.length > 0 && data.session) {
+        this.applyMarketFeed(data);
+        const updatedPrices: Record<string, number> = {...this.liveTickPrices()};
+        for (const q of data.quotes) {
+          updatedPrices[q.symbol] = q.price;
+        }
+        this.liveTickPrices.set(updatedPrices);
+      } else {
+        this.applyMarketFeed(buildClientMarketFeed());
       }
-      this.liveTickPrices.set(priceMap);
     } catch {
-      this.feedError.set('Market feed temporarily unavailable. Retrying automatically...');
+      this.applyMarketFeed(buildClientMarketFeed());
     } finally {
       this.loadingFeed.set(false);
     }
@@ -817,10 +860,18 @@ export class ScalpingEngineService {
           `/api/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${interval}`,
         ),
       );
-      return resp.candles ?? [];
+      if (Array.isArray(resp?.candles) && resp.candles.length > 0) {
+        return resp.candles;
+      }
     } catch {
-      return this.quotes().find((q) => q.symbol === symbol)?.candles ?? [];
+      // Fallback cleanly to client candles when backend /api route isn't running
     }
+
+    const quote = this.quotes().find((q) => q.symbol === symbol);
+    if (interval === '5m' && quote?.candles && quote.candles.length > 0) {
+      return quote.candles;
+    }
+    return buildClientChartCandles(symbol, interval, quote?.price ?? 250);
   }
 
   computeTradePlan(
@@ -918,10 +969,14 @@ export class ScalpingEngineService {
     const cfg = this.fb.botConfig();
     const nextState = !(cfg.botConnected && cfg.autoTradeEnabled);
 
-    await this.fb.updateBotSettings({
-      botConnected: nextState,
-      autoTradeEnabled: nextState,
-    });
+    try {
+      await this.fb.updateBotSettings({
+        botConnected: nextState,
+        autoTradeEnabled: nextState,
+      });
+    } catch {
+      // Keep local Paper Mode bot state running even if Firestore write fails
+    }
 
     if (nextState) {
       await Promise.all([this.refreshMarketFeed(), this.refreshMarketNews()]);

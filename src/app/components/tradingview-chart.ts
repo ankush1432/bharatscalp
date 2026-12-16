@@ -267,7 +267,7 @@ interface CrosshairOhlc {
               Margin ₹{{ plan.capitalRequired | number: '1.0-0' }} · Risk ₹{{ plan.riskAmount | number: '1.0-0' }} · Reward ₹{{ plan.rewardAmount | number: '1.0-0' }}
               <span aria-hidden="true"> · </span>
               <span [class]="plan.affordableInCapital ? 'text-emerald-700 font-semibold' : 'text-red-600 font-semibold'">
-                {{ plan.affordableInCapital ? 'Within ₹' + (fb.botConfig().capital | number: '1.0-0') + ' Capital' : 'Exceeds Capital' }}
+                {{ plan.affordableInCapital ? 'Within ₹' + (engine.effectiveCapital() | number: '1.0-0') + ' Capital' : 'Exceeds Capital' }}
               </span>
             </div>
           }

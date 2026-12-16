@@ -7,7 +7,6 @@ import {
   getDoc,
   limit,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -195,21 +194,39 @@ export class FirebaseTradingService {
     const q = query(
       collection(db, 'users', uid, 'trades'),
       where('ownerId', '==', uid),
-      orderBy('createdAt', 'desc'),
-      limit(50),
+      limit(100),
     );
 
     this.tradesUnsub = onSnapshot(
       q,
       (snapshot) => {
-        const items: ScalpTrade[] = snapshot.docs.map((d) => {
-          const data = d.data() as Omit<ScalpTrade, 'id'>;
-          return {
-            id: d.id,
-            ...data,
-          };
-        });
+        const toMillis = (ts: unknown): number => {
+          if (!ts) return 0;
+          if (typeof ts === 'object' && 'seconds' in ts && typeof (ts as {seconds: unknown}).seconds === 'number') {
+            return (ts as {seconds: number}).seconds * 1000;
+          }
+          if (ts instanceof Date) return ts.getTime();
+          if (typeof ts === 'string' || typeof ts === 'number') {
+            const parsed = new Date(ts).getTime();
+            return Number.isFinite(parsed) ? parsed : 0;
+          }
+          return 0;
+        };
+
+        const items: ScalpTrade[] = snapshot.docs
+          .map((d) => {
+            const data = d.data() as Omit<ScalpTrade, 'id'>;
+            return {
+              id: d.id,
+              ...data,
+            };
+          })
+          .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+
         this.trades.set(items);
+        if (this.errorBanner() === 'Unable to sync live trades from Firestore.') {
+          this.errorBanner.set(null);
+        }
       },
       (error) => {
         this.errorBanner.set('Unable to sync live trades from Firestore.');
