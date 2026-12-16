@@ -10,6 +10,7 @@ import {
   effect,
   inject,
   signal,
+  untracked,
 } from '@angular/core';
 import {DecimalPipe, isPlatformBrowser} from '@angular/common';
 import {MatIconModule} from '@angular/material/icon';
@@ -448,16 +449,23 @@ export class TradingViewChart implements AfterViewInit {
         color: updated.close >= updated.open ? 'rgba(16, 185, 129, 0.35)' : 'rgba(239, 68, 68, 0.35)',
       });
 
-      const currentHud = this.hudOhlc();
-      if (currentHud) {
-        this.hudOhlc.set({
-          ...currentHud,
-          open: updated.open,
-          high: updated.high,
-          low: updated.low,
-          close: updated.close,
-        });
-      }
+      untracked(() => {
+        const currentHud = this.hudOhlc();
+        if (
+          currentHud &&
+          (currentHud.close !== updated.close ||
+            currentHud.high !== updated.high ||
+            currentHud.low !== updated.low)
+        ) {
+          this.hudOhlc.set({
+            ...currentHud,
+            open: updated.open,
+            high: updated.high,
+            low: updated.low,
+            close: updated.close,
+          });
+        }
+      });
     });
 
     // Sync Entry, SL, 1:2 Target price lines and candle markers
@@ -612,10 +620,19 @@ export class TradingViewChart implements AfterViewInit {
     this.ema21Series = ema21Series;
 
     if (typeof ResizeObserver !== 'undefined') {
+      let lastWidth = container.clientWidth || 720;
+      let lastHeight = container.clientHeight || 450;
       this.resizeObserver = new ResizeObserver((entries) => {
         for (const entry of entries) {
-          const {width, height} = entry.contentRect;
-          if (width > 0 && height > 0) {
+          const width = Math.round(entry.contentRect.width);
+          const height = Math.round(entry.contentRect.height);
+          if (
+            width > 0 &&
+            height > 0 &&
+            (Math.abs(width - lastWidth) >= 2 || Math.abs(height - lastHeight) >= 2)
+          ) {
+            lastWidth = width;
+            lastHeight = height;
             chart.applyOptions({width, height});
           }
         }
