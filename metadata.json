@@ -1,0 +1,6 @@
+{
+  "name": "BharatScalp",
+  "description": "Automated NSE & BSE intraday scalping bot and live P&L dashboard engineered for ₹2,000 starting capital with 1:2 risk-to-reward enforcement.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

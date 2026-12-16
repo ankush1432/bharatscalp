@@ -1,0 +1,27 @@
+<div class="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+  <app-top-bar [activeTab]="activeTab()" (tabChange)="activeTab.set($event)" />
+
+  <main class="flex-1 mx-auto w-full max-w-[1360px] px-6 py-8">
+    @switch (activeTab()) {
+      @case ('dashboard') {
+        <app-dashboard-view (navigateTab)="activeTab.set($event)" />
+      }
+      @case ('strategies') {
+        <app-strategies-view />
+      }
+      @case ('ledger') {
+        <app-ledger-view />
+      }
+      @case ('deploy') {
+        <app-deploy-guide-view />
+      }
+    }
+  </main>
+
+  <footer class="border-t border-slate-200 bg-white">
+    <div class="mx-auto flex max-w-[1360px] flex-col sm:flex-row items-center justify-between gap-3 px-6 py-4 text-xs text-slate-500">
+      <span>BharatScalp · NSE &amp; BSE Intraday Risk Engine</span>
+      <span>For educational &amp; paper-trading automation. Verify broker API &amp; SEBI rules before live capital deployment.</span>
+    </div>
+  </footer>
+</div>

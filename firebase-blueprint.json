@@ -1,0 +1,229 @@
+{
+  "entities": {
+    "UserBotConfig": {
+      "title": "UserBotConfig",
+      "description": "Trading bot settings, capital configuration, risk rules, and live P&L summary for an authenticated trader.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the trader.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Trader display name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "capital": {
+          "type": "number",
+          "description": "Allocated trading capital in INR (default 2000)."
+        },
+        "maxDailyTrades": {
+          "type": "number",
+          "description": "Maximum scalping trades permitted per trading day (default 3)."
+        },
+        "riskRewardRatio": {
+          "type": "number",
+          "description": "Target risk-to-reward multiplier (default 2 for 1:2 RR)."
+        },
+        "riskPerTradePct": {
+          "type": "number",
+          "description": "Percentage of capital risked per trade (default 1.5)."
+        },
+        "exchangePreference": {
+          "type": "string",
+          "enum": ["BOTH", "NSE", "BSE"],
+          "description": "Exchange filter for auto-scalping execution."
+        },
+        "leverageMode": {
+          "type": "string",
+          "enum": ["MIS_5X", "CNC_1X"],
+          "description": "Intraday MIS 5x margin or 1x cash equity sizing."
+        },
+        "botConnected": {
+          "type": "boolean",
+          "description": "Whether the trading engine is currently connected to the market stream."
+        },
+        "autoTradeEnabled": {
+          "type": "boolean",
+          "description": "Whether 1-click automated scalping execution is enabled."
+        },
+        "preferredStrategy": {
+          "type": "string",
+          "enum": ["AUTO_BEST_4", "VWAP_EMA", "ORB_VOLUME", "RSI_BB", "SUPERTREND_MACD"],
+          "description": "Selected scalping strategy or consensus auto-selector across all 4 strategies."
+        },
+        "expiryRoutingMode": {
+          "type": "string",
+          "enum": ["AUTO_TUE", "FORCE_NIFTY_EXPIRY", "FORCE_BEST_MARKET"],
+          "description": "Auto-switch to Nifty 50 on Tuesday expiry days and best NSE/BSE market on other days."
+        },
+        "totalRealizedPnl": {
+          "type": "number",
+          "description": "Cumulative realized P&L in INR."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "capital",
+        "maxDailyTrades",
+        "riskRewardRatio",
+        "riskPerTradePct",
+        "exchangePreference",
+        "leverageMode",
+        "botConnected",
+        "autoTradeEnabled",
+        "preferredStrategy",
+        "expiryRoutingMode",
+        "totalRealizedPnl",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScalpTrade": {
+      "title": "ScalpTrade",
+      "description": "Individual NSE/BSE intraday scalping trade with automated Stop Loss and 1:2 Target.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the trader who owns this trade.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "NSE/BSE stock or ETF ticker symbol.",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9._\\-&]+$"
+        },
+        "exchange": {
+          "type": "string",
+          "enum": ["NSE", "BSE"],
+          "description": "Indian exchange where the trade was routed."
+        },
+        "strategyId": {
+          "type": "string",
+          "enum": ["VWAP_EMA", "ORB_VOLUME", "RSI_BB", "SUPERTREND_MACD", "NEWS_CATALYST", "ADAPTIVE_SYNTH"],
+          "description": "Scalping strategy identifier that triggered the signal."
+        },
+        "strategyName": {
+          "type": "string",
+          "description": "Human-readable name of the triggering strategy.",
+          "minLength": 3,
+          "maxLength": 60
+        },
+        "side": {
+          "type": "string",
+          "enum": ["BUY", "SELL"],
+          "description": "Trade direction."
+        },
+        "quantity": {
+          "type": "number",
+          "description": "Number of shares or ETF units."
+        },
+        "entryPrice": {
+          "type": "number",
+          "description": "Entry execution price in INR."
+        },
+        "exitPrice": {
+          "type": "number",
+          "description": "Exit execution price in INR (0 while OPEN)."
+        },
+        "stopLoss": {
+          "type": "number",
+          "description": "Automated Stop-Loss price in INR."
+        },
+        "targetPrice": {
+          "type": "number",
+          "description": "Automated Target price in INR enforcing 1:2 RR."
+        },
+        "riskAmount": {
+          "type": "number",
+          "description": "Maximum INR risk at Stop-Loss."
+        },
+        "rewardAmount": {
+          "type": "number",
+          "description": "Expected INR profit at Target (2x riskAmount)."
+        },
+        "realizedPnl": {
+          "type": "number",
+          "description": "Final realized P&L in INR once closed."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "TARGET_HIT", "SL_HIT", "CLOSED_MANUAL"],
+          "description": "Current lifecycle state of the trade."
+        },
+        "tradeDate": {
+          "type": "string",
+          "description": "IST trading session date YYYY-MM-DD.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when trade was opened."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when trade was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "exchange",
+        "strategyId",
+        "strategyName",
+        "side",
+        "quantity",
+        "entryPrice",
+        "exitPrice",
+        "stopLoss",
+        "targetPrice",
+        "riskAmount",
+        "rewardAmount",
+        "realizedPnl",
+        "status",
+        "tradeDate",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserBotConfig"
+      },
+      "description": "Stores each authenticated user's trading bot settings, capital, and cumulative P&L."
+    },
+    "/users/{userId}/trades/{tradeId}": {
+      "schema": {
+        "$ref": "#/entities/ScalpTrade"
+      },
+      "description": "Subcollection storing a user's live and historical NSE/BSE scalping trades."
+    }
+  }
+}
