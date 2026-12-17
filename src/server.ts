@@ -65,6 +65,13 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api')) {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  }
+  next();
+});
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env['GEMINI_API_KEY']?.trim() ?? '';
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
@@ -1430,10 +1437,10 @@ interface ShoonyaCredentials {
 }
 
 function getShoonyaCredentials(): ShoonyaCredentials | null {
-  const uid = process.env['SHOONYA_USER_ID']?.trim() ?? '';
+  const uid = (process.env['SHOONYA_USER_ID']?.trim() ?? '').toUpperCase();
   const pwd = process.env['SHOONYA_PASSWORD']?.trim() ?? '';
   const factor2 = process.env['SHOONYA_TOTP_OR_DOB']?.trim() ?? '';
-  const vc = process.env['SHOONYA_VENDOR_CODE']?.trim() ?? '';
+  const vc = (process.env['SHOONYA_VENDOR_CODE']?.trim() ?? '').toUpperCase();
   const apiKey = process.env['SHOONYA_API_KEY']?.trim() ?? '';
   const imei = process.env['SHOONYA_IMEI']?.trim() || 'abc1234';
   if (!uid || !pwd || !factor2 || !vc || !apiKey) {
@@ -1518,7 +1525,65 @@ function resolveShoonyaFactor2(rawFactor2: string): string {
   return rawFactor2;
 }
 
-async function loginShoonyaSession(creds: ShoonyaCredentials): Promise<{ok: true; token: string} | {ok: false; error: string}> {
+const SHOONYA_API_BASE = 'https://api.shoonya.com/NorenWClientAPI';
+let cachedShoonyaSession: {cacheKey: string; token: string; expiresAt: number} | null = null;
+
+async function postShoonyaEndpoint<T extends {stat?: string; emsg?: string}>(
+  endpoint: string,
+  payload: Record<string, unknown>,
+  token?: string,
+): Promise<{ok: true; data: T} | {ok: false; error: string}> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const body = token
+      ? `jData=${JSON.stringify(payload)}&jKey=${token}`
+      : `jData=${JSON.stringify(payload)}`;
+    const resp = await fetch(`${SHOONYA_API_BASE}/${endpoint}`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': 'Mozilla/5.0',
+        Accept: 'application/json',
+      },
+      body,
+    });
+    const rawText = await resp.text();
+    let parsed: T | null = null;
+    try {
+      parsed = JSON.parse(rawText) as T;
+    } catch {
+      return {
+        ok: false,
+        error: `Shoonya ${endpoint} returned HTTP ${resp.status} non-JSON response.`,
+      };
+    }
+    return {ok: true, data: parsed};
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : `Shoonya ${endpoint} request failed.`,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function loginShoonyaSession(
+  creds: ShoonyaCredentials,
+  forceRefresh = false,
+): Promise<{ok: true; token: string} | {ok: false; error: string}> {
+  const cacheKey = `${creds.uid}|${creds.apiKey}`;
+  if (
+    !forceRefresh &&
+    cachedShoonyaSession &&
+    cachedShoonyaSession.cacheKey === cacheKey &&
+    cachedShoonyaSession.expiresAt > Date.now()
+  ) {
+    return {ok: true, token: cachedShoonyaSession.token};
+  }
+
   const authPayload = {
     source: 'API',
     apkversion: '1.0.0',
@@ -1530,15 +1595,23 @@ async function loginShoonyaSession(creds: ShoonyaCredentials): Promise<{ok: true
     imei: creds.imei,
   };
 
-  const loginResp = await fetch('https://api.shoonya.com/NorenWClientTP/QuickAuth', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-    body: `jData=${encodeURIComponent(JSON.stringify(authPayload))}`,
-  });
-  const loginJson = (await loginResp.json()) as {stat?: string; susertoken?: string; emsg?: string};
+  const result = await postShoonyaEndpoint<{stat?: string; susertoken?: string; emsg?: string}>(
+    'QuickAuth',
+    authPayload,
+  );
+  if (!result.ok) {
+    return result;
+  }
+  const loginJson = result.data;
   if (loginJson.stat !== 'Ok' || !loginJson.susertoken) {
     return {ok: false, error: loginJson.emsg ?? 'Shoonya session authentication failed.'};
   }
+
+  cachedShoonyaSession = {
+    cacheKey,
+    token: loginJson.susertoken,
+    expiresAt: Date.now() + 2 * 60 * 60 * 1000,
+  };
   return {ok: true, token: loginJson.susertoken};
 }
 
@@ -1583,9 +1656,9 @@ app.get('/api/broker/shoonya/capital', async (req, res) => {
   }
 
   try {
-    const authResult = await loginShoonyaSession(creds);
+    let authResult = await loginShoonyaSession(creds);
     if (!authResult.ok) {
-      res.status(502).json({
+      res.json({
         configured: true,
         source: 'SHOONYA_ERROR',
         availableCapital: null,
@@ -1594,21 +1667,49 @@ app.get('/api/broker/shoonya/capital', async (req, res) => {
       return;
     }
 
-    const limitsResp = await fetch('https://api.shoonya.com/NorenWClientTP/Limits', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: `jData=${encodeURIComponent(JSON.stringify({uid: creds.uid, actid: creds.uid}))}&jKey=${encodeURIComponent(authResult.token)}`,
-    });
-    const limitsJson = (await limitsResp.json()) as {
+    interface ShoonyaLimitsResp {
       stat?: string;
       cash?: string;
       payin?: string;
       marginused?: string;
       emsg?: string;
-    };
+    }
 
+    let limitsResult = await postShoonyaEndpoint<ShoonyaLimitsResp>(
+      'Limits',
+      {uid: creds.uid, actid: creds.uid},
+      authResult.token,
+    );
+
+    if (
+      limitsResult.ok &&
+      limitsResult.data.stat !== 'Ok' &&
+      (limitsResult.data.emsg ?? '').toLowerCase().includes('session')
+    ) {
+      cachedShoonyaSession = null;
+      authResult = await loginShoonyaSession(creds, true);
+      if (authResult.ok) {
+        limitsResult = await postShoonyaEndpoint<ShoonyaLimitsResp>(
+          'Limits',
+          {uid: creds.uid, actid: creds.uid},
+          authResult.token,
+        );
+      }
+    }
+
+    if (!limitsResult.ok) {
+      res.json({
+        configured: true,
+        source: 'SHOONYA_ERROR',
+        availableCapital: null,
+        error: limitsResult.error,
+      });
+      return;
+    }
+
+    const limitsJson = limitsResult.data;
     if (limitsJson.stat !== 'Ok') {
-      res.status(502).json({
+      res.json({
         configured: true,
         source: 'SHOONYA_ERROR',
         availableCapital: null,
@@ -1630,7 +1731,7 @@ app.get('/api/broker/shoonya/capital', async (req, res) => {
       message: `Synced ₹${availableCapital.toFixed(2)} available cash from Shoonya.`,
     });
   } catch (err) {
-    res.status(502).json({
+    res.json({
       configured: true,
       source: 'SHOONYA_ERROR',
       availableCapital: null,
@@ -1689,10 +1790,10 @@ app.post('/api/broker/shoonya/order', async (req, res) => {
   }
 
   try {
-    const authResult = await loginShoonyaSession(creds);
+    let authResult = await loginShoonyaSession(creds);
     if (!authResult.ok) {
       res.status(502).json({
-        executedMode: 'PAPER',
+        executedMode: 'ERROR',
         error: authResult.error,
       });
       return;
@@ -1712,15 +1813,45 @@ app.post('/api/broker/shoonya/order', async (req, res) => {
       ordersource: 'API',
     };
 
-    const orderResp = await fetch('https://api.shoonya.com/NorenWClientTP/PlaceOrder', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: `jData=${encodeURIComponent(JSON.stringify(orderPayload))}&jKey=${encodeURIComponent(authResult.token)}`,
-    });
-    const orderJson = (await orderResp.json()) as {stat?: string; norenordno?: string; emsg?: string};
+    interface ShoonyaOrderResp {
+      stat?: string;
+      norenordno?: string;
+      emsg?: string;
+    }
+    let orderResult = await postShoonyaEndpoint<ShoonyaOrderResp>(
+      'PlaceOrder',
+      orderPayload,
+      authResult.token,
+    );
+
+    if (
+      orderResult.ok &&
+      orderResult.data.stat !== 'Ok' &&
+      (orderResult.data.emsg ?? '').toLowerCase().includes('session')
+    ) {
+      cachedShoonyaSession = null;
+      authResult = await loginShoonyaSession(creds, true);
+      if (authResult.ok) {
+        orderResult = await postShoonyaEndpoint<ShoonyaOrderResp>(
+          'PlaceOrder',
+          orderPayload,
+          authResult.token,
+        );
+      }
+    }
+
+    if (!orderResult.ok) {
+      res.status(502).json({
+        executedMode: 'ERROR',
+        error: orderResult.error,
+      });
+      return;
+    }
+
+    const orderJson = orderResult.data;
     if (orderJson.stat !== 'Ok') {
       res.status(502).json({
-        executedMode: 'PAPER',
+        executedMode: 'ERROR',
         error: orderJson.emsg ?? 'Shoonya rejected the order.',
       });
       return;
@@ -1733,7 +1864,7 @@ app.post('/api/broker/shoonya/order', async (req, res) => {
     });
   } catch (err) {
     res.status(502).json({
-      executedMode: 'PAPER',
+      executedMode: 'ERROR',
       error: err instanceof Error ? err.message : 'Shoonya API communication error.',
     });
   }

@@ -1,6 +1,13 @@
 import {computed, DestroyRef, inject, Injectable, PLATFORM_ID, signal} from '@angular/core';
 import {isPlatformBrowser} from '@angular/common';
-import {onAuthStateChanged, signInWithPopup, signOut, User} from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  User,
+} from 'firebase/auth';
 import {
   collection,
   doc,
@@ -66,6 +73,9 @@ export class FirebaseTradingService {
   constructor() {
     if (this.isBrowser) {
       testConnection().then((ok) => this.firestoreOnline.set(ok));
+      void getRedirectResult(auth).catch(() => {
+        // Ignore empty or cancelled redirect state
+      });
       this.authUnsub = onAuthStateChanged(auth, async (firebaseUser) => {
         this.user.set(firebaseUser);
         this.authReady.set(true);
@@ -106,6 +116,17 @@ export class FirebaseTradingService {
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (error) {
+      const code =
+        error && typeof error === 'object' && 'code' in error
+          ? String((error as {code?: unknown}).code)
+          : '';
+      if (code === 'auth/popup-blocked') {
+        await signInWithRedirect(auth, googleProvider);
+        return;
+      }
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
       this.errorBanner.set(
         error instanceof Error ? error.message : 'Google sign-in could not be completed.',
       );
