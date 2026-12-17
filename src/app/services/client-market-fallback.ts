@@ -37,7 +37,7 @@ const CLIENT_WATCHLIST: WatchlistDef[] = [
   {symbol: 'BEL.NS', name: 'Bharat Electronics', exchange: 'NSE', sector: 'Defence', basePrice: 294.7},
   {symbol: 'NIFTYBEES.NS', name: 'Nippon Nifty 50 ETF', exchange: 'NSE', sector: 'Index ETF', basePrice: 271.85},
   {symbol: 'BANKBEES.NS', name: 'Nippon Bank ETF', exchange: 'NSE', sector: 'Bank ETF', basePrice: 524.1},
-  {symbol: 'TATAMOTORS.NS', name: 'Tata Motors Ltd', exchange: 'NSE', sector: 'Auto', basePrice: 792.5},
+  {symbol: 'TMPV.NS', name: 'Tata Motors PV Ltd', exchange: 'NSE', sector: 'Auto', basePrice: 253.45},
   {symbol: 'HDFCBANK.NS', name: 'HDFC Bank Ltd', exchange: 'NSE', sector: 'Banking', basePrice: 1742.2},
   {symbol: 'INFY.NS', name: 'Infosys Ltd', exchange: 'NSE', sector: 'IT', basePrice: 1894.5},
   {symbol: 'TATASTEEL.BO', name: 'Tata Steel BSE', exchange: 'BSE', sector: 'Metals', basePrice: 148.55},

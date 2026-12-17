@@ -64,6 +64,27 @@ import {TradingViewChart} from './tradingview-chart';
                 {{ engine.session().sessionLabel }}
               </span>
               <span aria-hidden="true">·</span>
+              <span
+                class="font-semibold"
+                [class]="
+                  engine.tradingMode() === 'LIVE'
+                    ? 'text-red-700'
+                    : engine.liveFeedReady()
+                      ? 'text-emerald-700'
+                      : 'text-amber-700'
+                "
+              >
+                {{
+                  engine.tradingMode() === 'LIVE'
+                    ? 'LIVE Shoonya Mode'
+                    : engine.liveFeedReady()
+                      ? 'Paper Mode · Live NSE/BSE Feed'
+                      : engine.paperSimulatorActive()
+                        ? 'Paper Mode · Offline Simulator'
+                        : 'Awaiting Live Market Feed'
+                }}
+              </span>
+              <span aria-hidden="true">·</span>
               <span [class]="engine.activeExpiryMode() ? 'text-emerald-700 font-semibold' : 'text-slate-700 font-medium'">
                 {{
                   engine.activeExpiryMode()
@@ -83,9 +104,43 @@ import {TradingViewChart} from './tradingview-chart';
               }
             </div>
 
-            <h1 class="font-display text-2xl md:text-[28px] font-bold tracking-tight text-slate-900">
-              One-Click NSE &amp; BSE Scalping Bot
-            </h1>
+            <div class="flex flex-wrap items-center gap-3 pt-1">
+              <h1 class="font-display text-2xl md:text-[28px] font-bold tracking-tight text-slate-900">
+                One-Click NSE &amp; BSE Scalping Bot
+              </h1>
+
+              <!-- Explicit Paper vs Live Mode Selector -->
+              <div
+                class="inline-flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs"
+                role="group"
+                aria-label="Trading Execution Mode"
+              >
+                <button
+                  type="button"
+                  (click)="engine.setTradingMode('PAPER')"
+                  class="rounded-md px-3 py-1.5 font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                  [class]="
+                    engine.tradingMode() === 'PAPER'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  "
+                >
+                  Paper Mode
+                </button>
+                <button
+                  type="button"
+                  (click)="engine.setTradingMode('LIVE')"
+                  class="rounded-md px-3 py-1.5 font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                  [class]="
+                    engine.tradingMode() === 'LIVE'
+                      ? 'bg-red-600 text-white shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  "
+                >
+                  Live Mode (Shoonya)
+                </button>
+              </div>
+            </div>
 
             <p class="text-sm text-slate-600 leading-relaxed">
               {{ engine.lastBotActionMessage() }}
@@ -116,7 +171,7 @@ import {TradingViewChart} from './tradingview-chart';
               class="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <mat-icon class="!text-[16px] !w-4 !h-4 text-emerald-700">bolt</mat-icon>
-              <span>Execute 1:2 Setup</span>
+              <span>{{ engine.tradingMode() === 'LIVE' ? 'Execute LIVE 1:2' : 'Execute Paper 1:2' }}</span>
             </button>
 
             <button
@@ -126,10 +181,51 @@ import {TradingViewChart} from './tradingview-chart';
               class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <mat-icon class="!text-[16px] !w-4 !h-4" [class.animate-spin]="engine.loadingFeed()">refresh</mat-icon>
-              <span>Sync Feed</span>
+              <span>Sync Live Feed</span>
             </button>
           </div>
         </div>
+
+        @if (!engine.liveFeedReady()) {
+          <div class="mt-4 pt-4 border-t border-slate-100 flex flex-col gap-3 md:flex-row md:items-center md:justify-between rounded-lg bg-amber-50/70 border border-amber-200 px-4 py-3 text-xs">
+            <div class="text-amber-900 space-y-0.5">
+              <div class="font-semibold">
+                Live NSE/BSE &amp; Shoonya Backend Disconnected
+              </div>
+              <div class="text-[11px] text-amber-800">
+                {{
+                  engine.feedError() ||
+                    'Static hosting does not run Express /api routes or .env secrets. Point Backend URL to your Express server (http://localhost:3000 or Cloud Run).'
+                }}
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                (click)="usePresetBackend('http://localhost:3000')"
+                class="rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              >
+                Connect Local (:3000)
+              </button>
+              <button
+                type="button"
+                (click)="usePresetBackend('https://ais-pre-5bw76pi5fb5xluj44ev6cx-556557827372.asia-southeast1.run.app')"
+                class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+              >
+                Connect Cloud Backend
+              </button>
+              @if (engine.tradingMode() === 'PAPER' && !engine.paperSimulatorActive()) {
+                <button
+                  type="button"
+                  (click)="engine.enableOfflinePaperSimulator()"
+                  class="rounded-lg border border-amber-300 bg-amber-100 px-3 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-200 cursor-pointer whitespace-nowrap"
+                >
+                  Use Offline Simulator
+                </button>
+              }
+            </div>
+          </div>
+        }
       </section>
 
       <!-- 4-Column KPI Strip -->
@@ -655,7 +751,13 @@ import {TradingViewChart} from './tradingview-chart';
             </div>
 
             @if (engine.top5EquityPicks().length === 0) {
-              <div class="p-5 text-xs text-slate-500">Scanning NSE &amp; BSE stocks for top 5 setups...</div>
+              <div class="p-5 text-xs text-slate-500">
+                {{
+                  engine.loadingFeed()
+                    ? 'Fetching live NSE & BSE quotes...'
+                    : (engine.feedError() || 'Waiting for live NSE & BSE market feed. Hardcoded demo data is disabled.')
+                }}
+              </div>
             } @else {
               <div class="grid grid-cols-1 sm:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-100">
                 @for (pick of engine.top5EquityPicks(); track pick.quote.symbol; let idx = $index) {
@@ -760,6 +862,13 @@ import {TradingViewChart} from './tradingview-chart';
                 <div class="h-10 rounded bg-slate-100"></div>
                 <div class="h-10 rounded bg-slate-100"></div>
                 <div class="h-10 rounded bg-slate-100"></div>
+              </div>
+            } @else if (visibleScannerQuotes().length === 0) {
+              <div class="p-6 text-xs text-slate-500">
+                {{
+                  engine.feedError() ||
+                    'No live quotes loaded yet. Connect your Express backend or click Sync Live Feed.'
+                }}
               </div>
             } @else {
               <div class="overflow-x-auto">
@@ -971,24 +1080,55 @@ import {TradingViewChart} from './tradingview-chart';
               </button>
             </form>
 
-            <div class="border-t border-slate-100 pt-4 space-y-2 text-xs">
+            <div class="border-t border-slate-100 pt-4 space-y-3 text-xs">
               <div class="flex items-center justify-between gap-2">
                 <span class="font-semibold text-slate-800">Shoonya (Finvasia) API Bridge</span>
                 <span
                   class="font-medium"
                   [class]="engine.shoonyaStatus().configured ? 'text-emerald-700' : 'text-amber-700'"
                 >
-                  {{ engine.shoonyaStatus().configured ? 'Live Ready' : 'Paper Mode' }}
+                  {{ engine.shoonyaStatus().configured ? 'Live Ready' : 'Not Connected' }}
                 </span>
               </div>
               <p class="text-[11px] text-slate-500 leading-relaxed">
                 @if (engine.shoonyaStatus().configured) {
                   <span>Connected to Shoonya User {{ engine.shoonyaStatus().maskedUserId }}. Capital and orders sync via server-side API.</span>
                 } @else {
-                  <span>Add <code class="font-mono bg-slate-100 px-1 rounded">SHOONYA_*</code> secrets on the server to fetch broker capital and route ₹0-brokerage orders.</span>
+                  <span>Requires an Express backend server running with <code class="font-mono bg-slate-100 px-1 rounded">SHOONYA_*</code> keys in <code class="font-mono bg-slate-100 px-1 rounded">.env</code>.</span>
                 }
               </p>
-              <div class="flex items-center gap-4">
+
+              @if (engine.brokerCapitalMessage()) {
+                <div class="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700 leading-relaxed">
+                  {{ engine.brokerCapitalMessage() }}
+                </div>
+              }
+
+              <form [formGroup]="backendUrlForm" (ngSubmit)="saveBackendUrl()" class="space-y-1.5">
+                <label
+                  for="backend-server-url-input"
+                  class="block text-[11px] font-medium text-slate-600"
+                >
+                  Backend Server URL (blank = same-origin /api)
+                </label>
+                <div class="flex items-center gap-2">
+                  <input
+                    id="backend-server-url-input"
+                    type="text"
+                    formControlName="url"
+                    placeholder="http://localhost:3000"
+                    class="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                  >
+                    Connect
+                  </button>
+                </div>
+              </form>
+
+              <div class="flex flex-wrap items-center gap-4">
                 <button
                   type="button"
                   (click)="engine.syncCapitalFromBroker()"
@@ -996,6 +1136,13 @@ import {TradingViewChart} from './tradingview-chart';
                   class="text-[11px] font-semibold text-slate-800 hover:underline cursor-pointer"
                 >
                   {{ engine.syncingCapital() ? 'Syncing Capital...' : 'Sync Broker Capital' }}
+                </button>
+                <button
+                  type="button"
+                  (click)="engine.refreshBrokerStatus()"
+                  class="text-[11px] font-semibold text-slate-600 hover:underline cursor-pointer"
+                >
+                  Check Bridge
                 </button>
                 <button
                   type="button"
@@ -1180,6 +1327,10 @@ export class DashboardView {
     }),
   });
 
+  readonly backendUrlForm = new FormGroup({
+    url: new FormControl<string>('', {nonNullable: true}),
+  });
+
   readonly visibleScannerQuotes = computed(() => {
     const exch = this.scannerExchange();
     return this.engine.rankedSetups().filter((item) => exch === 'ALL' || item.quote.exchange === exch);
@@ -1236,6 +1387,19 @@ export class DashboardView {
         {emitEvent: false},
       );
     });
+    effect(() => {
+      const url = this.engine.backendBaseUrl();
+      this.backendUrlForm.patchValue({url}, {emitEvent: false});
+    });
+  }
+
+  async saveBackendUrl(): Promise<void> {
+    await this.engine.setBackendBaseUrl(this.backendUrlForm.controls.url.getRawValue());
+  }
+
+  async usePresetBackend(url: string): Promise<void> {
+    this.backendUrlForm.patchValue({url}, {emitEvent: false});
+    await this.engine.setBackendBaseUrl(url);
   }
 
   getStrategyTopMatch(strategyId: string): {symbol: string; direction: string; score: number} | null {

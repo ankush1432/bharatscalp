@@ -6,9 +6,39 @@ import {
 } from '@angular/ssr/node';
 import {GoogleGenAI} from '@google/genai';
 import express from 'express';
-import {createHash} from 'node:crypto';
+import {createHash, createHmac} from 'node:crypto';
+import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import firebaseConfig from '../firebase-applet-config.json';
+
+function loadDotEnvFile(): void {
+  const envPath = join(process.cwd(), '.env');
+  if (!existsSync(envPath)) return;
+  try {
+    const content = readFileSync(envPath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim();
+      let val = line.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (key && process.env[key] === undefined) {
+        process.env[key] = val;
+      }
+    }
+  } catch {
+    // Ignore unreadable .env files
+  }
+}
+
+loadDotEnvFile();
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
 
@@ -16,6 +46,24 @@ const app = express();
 const angularApp = new AngularNodeAppEngine();
 
 app.use(express.json());
+
+const ALLOWED_CORS_ORIGIN_RE =
+  /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$|^https:\/\/(bharatscalp-live\.web\.app|bharatscalp-live\.firebaseapp\.com|[a-z0-9-]+\.run\.app)$/i;
+
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && ALLOWED_CORS_ORIGIN_RE.test(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env['GEMINI_API_KEY']?.trim() ?? '';
@@ -63,7 +111,7 @@ const WATCHLIST: WatchlistDef[] = [
   {symbol: 'BEL.NS', name: 'Bharat Electronics', exchange: 'NSE', sector: 'Defence', fallbackPrice: 294.7},
   {symbol: 'NIFTYBEES.NS', name: 'Nippon Nifty 50 ETF', exchange: 'NSE', sector: 'Index ETF', fallbackPrice: 271.85},
   {symbol: 'BANKBEES.NS', name: 'Nippon Bank ETF', exchange: 'NSE', sector: 'Bank ETF', fallbackPrice: 524.1},
-  {symbol: 'TATAMOTORS.NS', name: 'Tata Motors Ltd', exchange: 'NSE', sector: 'Auto', fallbackPrice: 792.5},
+  {symbol: 'TMPV.NS', name: 'Tata Motors PV Ltd', exchange: 'NSE', sector: 'Auto', fallbackPrice: 253.45},
   {symbol: 'HDFCBANK.NS', name: 'HDFC Bank Ltd', exchange: 'NSE', sector: 'Banking', fallbackPrice: 1742.2},
   {symbol: 'INFY.NS', name: 'Infosys Ltd', exchange: 'NSE', sector: 'IT', fallbackPrice: 1894.5},
   {symbol: 'TATASTEEL.BO', name: 'Tata Steel BSE', exchange: 'BSE', sector: 'Metals', fallbackPrice: 148.55},
@@ -138,7 +186,7 @@ function getIstSessionInfo(): {
     isSensexExpiryDay,
     isMonthlyNseExpiry: isLastTuesday,
     activeExpiryIndices,
-    sessionLabel: isOpen ? 'Market Live (09:15–15:30 IST)' : 'After-Hours / Paper Feed',
+    sessionLabel: isOpen ? 'Market Live (09:15–15:30 IST)' : 'After-Hours · Last Live Close',
   };
 }
 
@@ -333,29 +381,6 @@ function evaluateStrategies(bars: CandleBar[], lastPrice: number): {
   };
 }
 
-function buildSyntheticBars(basePrice: number, count = 60, intervalMs = 300_000): CandleBar[] {
-  const bars: CandleBar[] = [];
-  let price = basePrice * 0.996;
-  const now = Date.now();
-  for (let i = 0; i < count; i++) {
-    const wave = Math.sin(i * 0.45) * basePrice * 0.0018 + (i > count * 0.6 ? basePrice * 0.0004 : 0);
-    const open = price;
-    const close = Number((price + wave).toFixed(2));
-    const high = Number((Math.max(open, close) + basePrice * 0.0012).toFixed(2));
-    const low = Number((Math.min(open, close) - basePrice * 0.0011).toFixed(2));
-    bars.push({
-      timestamp: now - (count - i) * intervalMs,
-      open,
-      high,
-      low,
-      close,
-      volume: Math.round(45000 + (i % 5) * 18000 + (i === count - 1 ? 35000 : 0)),
-    });
-    price = close;
-  }
-  return bars;
-}
-
 interface OhlcvCandle {
   time: number;
   open: number;
@@ -434,90 +459,106 @@ interface YahooChartResponse {
   };
 }
 
+type LiveSymbolFetchResult =
+  | {
+      ok: true;
+      price: number;
+      prevClose: number;
+      bars: CandleBar[];
+      source: 'LIVE_YAHOO';
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
 async function fetchYahooSymbol(
   symbol: string,
-  fallbackPrice: number,
   interval: '1m' | '5m' | '15m' = '5m',
-): Promise<{
-  price: number;
-  prevClose: number;
-  bars: CandleBar[];
-  source: 'LIVE_YAHOO' | 'CACHED_FALLBACK';
-}> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3500);
+): Promise<LiveSymbolFetchResult> {
   const range = interval === '1m' ? '1d' : '5d';
-  const intervalMs = interval === '1m' ? 60_000 : interval === '15m' ? 900_000 : 300_000;
-  try {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${range}`;
-    const resp = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0',
-        Accept: 'application/json',
-      },
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = (await resp.json()) as YahooChartResponse;
-    const result = data.chart?.result?.[0];
-    const meta = result?.meta;
-    const timestamps = result?.timestamp ?? [];
-    const quote = result?.indicators?.quote?.[0];
+  const hosts = ['https://query1.finance.yahoo.com', 'https://query2.finance.yahoo.com'];
+  let lastError = 'Live market feed unavailable';
 
-    const bars: CandleBar[] = [];
-    if (quote && timestamps.length > 0) {
-      for (let i = 0; i < timestamps.length; i++) {
-        const close = quote.close?.[i];
-        const open = quote.open?.[i];
-        const high = quote.high?.[i];
-        const low = quote.low?.[i];
-        const volume = quote.volume?.[i] ?? 0;
-        if (
-          typeof close === 'number' &&
-          typeof open === 'number' &&
-          typeof high === 'number' &&
-          typeof low === 'number'
-        ) {
-          bars.push({
-            timestamp: timestamps[i] * 1000,
-            open,
-            high,
-            low,
-            close,
-            volume: typeof volume === 'number' ? volume : 0,
-          });
+  for (const host of hosts) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 6500);
+    try {
+      const url = `${host}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${range}`;
+      const resp = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+          Accept: 'application/json',
+        },
+      });
+      if (!resp.ok) {
+        lastError = `Yahoo Finance HTTP ${resp.status} for ${symbol}`;
+        continue;
+      }
+      const data = (await resp.json()) as YahooChartResponse;
+      const result = data.chart?.result?.[0];
+      const meta = result?.meta;
+      const timestamps = result?.timestamp ?? [];
+      const quote = result?.indicators?.quote?.[0];
+
+      const bars: CandleBar[] = [];
+      if (quote && timestamps.length > 0) {
+        for (let i = 0; i < timestamps.length; i++) {
+          const close = quote.close?.[i];
+          const open = quote.open?.[i];
+          const high = quote.high?.[i];
+          const low = quote.low?.[i];
+          const volume = quote.volume?.[i] ?? 0;
+          if (
+            typeof close === 'number' &&
+            typeof open === 'number' &&
+            typeof high === 'number' &&
+            typeof low === 'number'
+          ) {
+            bars.push({
+              timestamp: timestamps[i] * 1000,
+              open,
+              high,
+              low,
+              close,
+              volume: typeof volume === 'number' ? volume : 0,
+            });
+          }
         }
       }
+
+      const rawPrice =
+        typeof meta?.regularMarketPrice === 'number'
+          ? meta.regularMarketPrice
+          : bars[bars.length - 1]?.close;
+      if (typeof rawPrice !== 'number' || !Number.isFinite(rawPrice) || bars.length < 2) {
+        lastError = `No live OHLCV bars returned for ${symbol}`;
+        continue;
+      }
+
+      const prevClose =
+        typeof meta?.chartPreviousClose === 'number'
+          ? meta.chartPreviousClose
+          : typeof meta?.previousClose === 'number'
+            ? meta.previousClose
+            : rawPrice;
+
+      return {
+        ok: true,
+        price: Number(rawPrice.toFixed(2)),
+        prevClose: Number(prevClose.toFixed(2)),
+        bars,
+        source: 'LIVE_YAHOO',
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : `Failed to fetch ${symbol}`;
+    } finally {
+      clearTimeout(timeout);
     }
-
-    const price =
-      typeof meta?.regularMarketPrice === 'number'
-        ? meta.regularMarketPrice
-        : bars[bars.length - 1]?.close ?? fallbackPrice;
-    const prevClose =
-      typeof meta?.chartPreviousClose === 'number'
-        ? meta.chartPreviousClose
-        : typeof meta?.previousClose === 'number'
-          ? meta.previousClose
-          : price;
-
-    return {
-      price: Number(price.toFixed(2)),
-      prevClose: Number(prevClose.toFixed(2)),
-      bars: bars.length >= 10 ? bars : buildSyntheticBars(price, 60, intervalMs),
-      source: 'LIVE_YAHOO',
-    };
-  } catch {
-    const bars = buildSyntheticBars(fallbackPrice, 60, intervalMs);
-    return {
-      price: bars[bars.length - 1].close,
-      prevClose: fallbackPrice,
-      bars,
-      source: 'CACHED_FALLBACK',
-    };
-  } finally {
-    clearTimeout(timeout);
   }
+
+  return {ok: false, error: lastError};
 }
 
 function buildIndexOptionQuotes(params: {
@@ -525,7 +566,7 @@ function buildIndexOptionQuotes(params: {
   prefix: string;
   label: string;
   exchange: 'NSE' | 'BSE';
-  spotData: {price: number; prevClose: number; bars: CandleBar[]; source: 'LIVE_YAHOO' | 'CACHED_FALLBACK'};
+  spotData: {price: number; prevClose: number; bars: CandleBar[]; source: 'LIVE_YAHOO'};
   strikeStep: number;
   lotSize: number;
   basePremium: number;
@@ -628,14 +669,15 @@ app.get('/api/market/quotes', async (_req, res) => {
   try {
     const sessionBase = getIstSessionInfo();
 
-    const [niftySpotData, bankNiftyData, finNiftyData, sensexSpotData, stockResults] = await Promise.all([
-      fetchYahooSymbol('^NSEI', 24618.4),
-      fetchYahooSymbol('^NSEBANK', 52480.2),
-      fetchYahooSymbol('NIFTY_FIN_SERVICE.NS', 23840.5),
-      fetchYahooSymbol('^BSESN', 81492.6),
+    const [niftySpotData, bankNiftyData, finNiftyData, sensexSpotData, rawStockResults] = await Promise.all([
+      fetchYahooSymbol('^NSEI'),
+      fetchYahooSymbol('^NSEBANK'),
+      fetchYahooSymbol('NIFTY_FIN_SERVICE.NS'),
+      fetchYahooSymbol('^BSESN'),
       Promise.all(
         WATCHLIST.map(async (item) => {
-          const data = await fetchYahooSymbol(item.symbol, item.fallbackPrice);
+          const data = await fetchYahooSymbol(item.symbol);
+          if (!data.ok) return null;
           const change = Number((data.price - data.prevClose).toFixed(2));
           const changePct = data.prevClose > 0 ? Number(((change / data.prevClose) * 100).toFixed(2)) : 0;
           const analysis = evaluateStrategies(data.bars, data.price);
@@ -658,59 +700,30 @@ app.get('/api/market/quotes', async (_req, res) => {
       ),
     ]);
 
-    const niftyOpts = buildIndexOptionQuotes({
-      indexGroup: 'NIFTY50',
-      prefix: 'NIFTY',
-      label: 'Nifty 50',
-      exchange: 'NSE',
-      spotData: niftySpotData,
-      strikeStep: 50,
-      lotSize: 75,
-      basePremium: 21.5,
-    });
-
-    const finNiftyOpts = buildIndexOptionQuotes({
-      indexGroup: 'FINNIFTY',
-      prefix: 'FINNIFTY',
-      label: 'FinNifty',
-      exchange: 'NSE',
-      spotData: finNiftyData,
-      strikeStep: 50,
-      lotSize: 65,
-      basePremium: 23.0,
-    });
-
-    const bankNiftyOpts = buildIndexOptionQuotes({
-      indexGroup: 'BANKNIFTY',
-      prefix: 'BANKNIFTY',
-      label: 'Bank Nifty',
-      exchange: 'NSE',
-      spotData: bankNiftyData,
-      strikeStep: 100,
-      lotSize: 30,
-      basePremium: 54.0,
-    });
-
-    const sensexOpts = buildIndexOptionQuotes({
-      indexGroup: 'SENSEX',
-      prefix: 'SENSEX',
-      label: 'Sensex',
-      exchange: 'BSE',
-      spotData: sensexSpotData,
-      strikeStep: 100,
-      lotSize: 20,
-      basePremium: 68.0,
-    });
+    const stockResults = rawStockResults.filter((item): item is NonNullable<typeof item> => item !== null);
+    const optionQuotes: (
+      | ReturnType<typeof buildIndexOptionQuotes>['ceQuote']
+      | ReturnType<typeof buildIndexOptionQuotes>['peQuote']
+    )[] = [];
+    const benchmarks: {
+      symbol: string;
+      label: string;
+      exchange: 'NSE' | 'BSE';
+      price: number;
+      change: number;
+      changePct: number;
+      source: 'LIVE_YAHOO';
+    }[] = [];
 
     const mkBench = (
       symbol: string,
       label: string,
       exchange: 'NSE' | 'BSE',
-      d: {price: number; prevClose: number; source: 'LIVE_YAHOO' | 'CACHED_FALLBACK'},
+      d: {price: number; prevClose: number; source: 'LIVE_YAHOO'},
     ) => {
       const change = Number((d.price - d.prevClose).toFixed(2));
       const changePct = d.prevClose > 0 ? Number(((change / d.prevClose) * 100).toFixed(2)) : 0;
-      return {
+      benchmarks.push({
         symbol,
         label,
         exchange,
@@ -718,38 +731,91 @@ app.get('/api/market/quotes', async (_req, res) => {
         change,
         changePct,
         source: d.source,
-      };
+      });
     };
 
-    const benchmarks = [
-      mkBench('^NSEI', 'NIFTY 50', 'NSE', niftySpotData),
-      mkBench('^NSEBANK', 'BANK NIFTY', 'NSE', bankNiftyData),
-      mkBench('NIFTY_FIN_SERVICE.NS', 'FINNIFTY', 'NSE', finNiftyData),
-      mkBench('^BSESN', 'SENSEX', 'BSE', sensexSpotData),
-    ];
+    let niftyAtmStrike = 0;
+    if (niftySpotData.ok) {
+      mkBench('^NSEI', 'NIFTY 50', 'NSE', niftySpotData);
+      const niftyOpts = buildIndexOptionQuotes({
+        indexGroup: 'NIFTY50',
+        prefix: 'NIFTY',
+        label: 'Nifty 50',
+        exchange: 'NSE',
+        spotData: niftySpotData,
+        strikeStep: 50,
+        lotSize: 75,
+        basePremium: 21.5,
+      });
+      niftyAtmStrike = niftyOpts.atmStrike;
+      optionQuotes.push(niftyOpts.ceQuote, niftyOpts.peQuote);
+    }
+
+    if (bankNiftyData.ok) {
+      mkBench('^NSEBANK', 'BANK NIFTY', 'NSE', bankNiftyData);
+      const bankNiftyOpts = buildIndexOptionQuotes({
+        indexGroup: 'BANKNIFTY',
+        prefix: 'BANKNIFTY',
+        label: 'Bank Nifty',
+        exchange: 'NSE',
+        spotData: bankNiftyData,
+        strikeStep: 100,
+        lotSize: 30,
+        basePremium: 54.0,
+      });
+      optionQuotes.push(bankNiftyOpts.ceQuote, bankNiftyOpts.peQuote);
+    }
+
+    if (finNiftyData.ok) {
+      mkBench('NIFTY_FIN_SERVICE.NS', 'FINNIFTY', 'NSE', finNiftyData);
+      const finNiftyOpts = buildIndexOptionQuotes({
+        indexGroup: 'FINNIFTY',
+        prefix: 'FINNIFTY',
+        label: 'FinNifty',
+        exchange: 'NSE',
+        spotData: finNiftyData,
+        strikeStep: 50,
+        lotSize: 65,
+        basePremium: 23.0,
+      });
+      optionQuotes.push(finNiftyOpts.ceQuote, finNiftyOpts.peQuote);
+    }
+
+    if (sensexSpotData.ok) {
+      mkBench('^BSESN', 'SENSEX', 'BSE', sensexSpotData);
+      const sensexOpts = buildIndexOptionQuotes({
+        indexGroup: 'SENSEX',
+        prefix: 'SENSEX',
+        label: 'Sensex',
+        exchange: 'BSE',
+        spotData: sensexSpotData,
+        strikeStep: 100,
+        lotSize: 20,
+        basePremium: 68.0,
+      });
+      optionQuotes.push(sensexOpts.ceQuote, sensexOpts.peQuote);
+    }
+
+    const allQuotes = [...optionQuotes, ...stockResults];
+    if (allQuotes.length === 0) {
+      res.status(502).json({
+        error: 'Unable to fetch live NSE/BSE quotes from upstream market feed right now.',
+      });
+      return;
+    }
 
     res.json({
       session: {
         ...sessionBase,
-        niftyAtmStrike: niftyOpts.atmStrike,
+        niftyAtmStrike,
       },
       benchmarks,
-      quotes: [
-        niftyOpts.ceQuote,
-        niftyOpts.peQuote,
-        finNiftyOpts.ceQuote,
-        finNiftyOpts.peQuote,
-        bankNiftyOpts.ceQuote,
-        bankNiftyOpts.peQuote,
-        sensexOpts.ceQuote,
-        sensexOpts.peQuote,
-        ...stockResults,
-      ],
+      quotes: allQuotes,
       fetchedAt: new Date().toISOString(),
     });
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Failed to fetch market quotes',
+      error: err instanceof Error ? err.message : 'Failed to fetch live market quotes',
     });
   }
 });
@@ -771,14 +837,18 @@ app.get('/api/market/candles', async (req, res) => {
     if (isOption) {
       const isCall = symbol.endsWith('CE');
       const spotConfig = symbol.startsWith('BANKNIFTY')
-        ? {spot: '^NSEBANK', fallback: 52480.2, basePremium: 54.0}
+        ? {spot: '^NSEBANK', basePremium: 54.0}
         : symbol.startsWith('FINNIFTY')
-          ? {spot: 'NIFTY_FIN_SERVICE.NS', fallback: 23840.5, basePremium: 23.0}
+          ? {spot: 'NIFTY_FIN_SERVICE.NS', basePremium: 23.0}
           : symbol.startsWith('SENSEX')
-            ? {spot: '^BSESN', fallback: 81492.6, basePremium: 68.0}
-            : {spot: '^NSEI', fallback: 24618.4, basePremium: 21.5};
+            ? {spot: '^BSESN', basePremium: 68.0}
+            : {spot: '^NSEI', basePremium: 21.5};
 
-      const spotData = await fetchYahooSymbol(spotConfig.spot, spotConfig.fallback, interval);
+      const spotData = await fetchYahooSymbol(spotConfig.spot, interval);
+      if (!spotData.ok) {
+        res.status(502).json({error: spotData.error});
+        return;
+      }
       const spotChange = spotData.price - spotData.prevClose;
       const endPremium = Number(
         Math.max(
@@ -793,7 +863,11 @@ app.get('/api/market/candles', async (req, res) => {
       return;
     }
 
-    const data = await fetchYahooSymbol(watchItem!.symbol, watchItem!.fallbackPrice, interval);
+    const data = await fetchYahooSymbol(watchItem!.symbol, interval);
+    if (!data.ok) {
+      res.status(502).json({error: data.error});
+      return;
+    }
     res.json({
       symbol,
       interval,
@@ -802,7 +876,7 @@ app.get('/api/market/candles', async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Failed to fetch candles',
+      error: err instanceof Error ? err.message : 'Failed to fetch live candles',
     });
   }
 });
@@ -848,7 +922,7 @@ function matchSymbolsFromHeadline(text: string): string[] {
     {keywords: ['STATE BANK', 'SBI', 'PSU BANK'], symbols: ['SBIN.NS', 'SBIN.BO']},
     {keywords: ['POWER GRID', 'POWERGRID'], symbols: ['POWERGRID.NS']},
     {keywords: ['BHARAT ELECTRONICS', 'BEL ', 'DEFENCE'], symbols: ['BEL.NS']},
-    {keywords: ['TATA MOTORS', 'TATAMOTORS', 'JLR', 'EV'], symbols: ['TATAMOTORS.NS']},
+    {keywords: ['TATA MOTORS', 'TATAMOTORS', 'TMPV', 'JLR', 'EV'], symbols: ['TMPV.NS']},
     {keywords: ['HDFC BANK', 'HDFCBANK'], symbols: ['HDFCBANK.NS']},
     {keywords: ['INFOSYS', 'INFY', 'IT SECTOR'], symbols: ['INFY.NS']},
     {keywords: ['RELIANCE', 'JIO'], symbols: ['RELIANCE.BO']},
@@ -1038,7 +1112,7 @@ async function analyzeNewsWithGemini(
 
   try {
     const prompt = `Classify these Indian stock market (NSE/BSE) headlines for intraday scalping.
-Valid stock/index symbols: TATASTEEL.NS, ITC.NS, SBIN.NS, POWERGRID.NS, BEL.NS, TATAMOTORS.NS, HDFCBANK.NS, INFY.NS, RELIANCE.BO, NIFTYBEES.NS, BANKBEES.NS, NIFTY50, BANKNIFTY, FINNIFTY, SENSEX.
+Valid stock/index symbols: TATASTEEL.NS, ITC.NS, SBIN.NS, POWERGRID.NS, BEL.NS, TMPV.NS, HDFCBANK.NS, INFY.NS, RELIANCE.BO, NIFTYBEES.NS, BANKBEES.NS, NIFTY50, BANKNIFTY, FINNIFTY, SENSEX.
 
 Headlines:
 ${rawItems.map((item, idx) => `${idx}. ${item.title}`).join('\n')}`;
@@ -1406,13 +1480,51 @@ function isAllowedExpiryOptionSymbol(symbol: string): boolean {
   return /^(NIFTY|FINNIFTY|BANKNIFTY|SENSEX)\d{5}(CE|PE)$/.test(symbol);
 }
 
+function generateTotpFromBase32(base32Secret: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const cleaned = base32Secret.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of cleaned) {
+    const idx = alphabet.indexOf(ch);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  const key = Buffer.from(bytes);
+  const counter = Math.floor(Date.now() / 1000 / 30);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter));
+  const hmac = createHmac('sha1', key).update(msg).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(code % 1_000_000).padStart(6, '0');
+}
+
+function resolveShoonyaFactor2(rawFactor2: string): string {
+  const cleaned = rawFactor2.replace(/\s+/g, '');
+  if (/^[A-Za-z2-7=]{16,}$/.test(cleaned) && !/^\d+$/.test(cleaned)) {
+    return generateTotpFromBase32(cleaned);
+  }
+  return rawFactor2;
+}
+
 async function loginShoonyaSession(creds: ShoonyaCredentials): Promise<{ok: true; token: string} | {ok: false; error: string}> {
   const authPayload = {
     source: 'API',
     apkversion: '1.0.0',
     uid: creds.uid,
     pwd: sha256Hex(creds.pwd),
-    factor2: creds.factor2,
+    factor2: resolveShoonyaFactor2(creds.factor2),
     vc: creds.vc,
     appkey: sha256Hex(`${creds.uid}|${creds.apiKey}`),
     imei: creds.imei,
@@ -1432,6 +1544,13 @@ async function loginShoonyaSession(creds: ShoonyaCredentials): Promise<{ok: true
 
 app.get('/api/broker/shoonya/status', (_req, res) => {
   const creds = getShoonyaCredentials();
+  const missingFields = [
+    'SHOONYA_USER_ID',
+    'SHOONYA_PASSWORD',
+    'SHOONYA_TOTP_OR_DOB',
+    'SHOONYA_VENDOR_CODE',
+    'SHOONYA_API_KEY',
+  ].filter((key) => !(process.env[key]?.trim()));
   const maskedUserId = creds
     ? `${creds.uid.slice(0, 2)}***${creds.uid.slice(-2)}`
     : null;
@@ -1440,6 +1559,7 @@ app.get('/api/broker/shoonya/status', (_req, res) => {
     configured: creds !== null,
     mode: creds ? 'LIVE_READY' : 'PAPER_ONLY',
     maskedUserId,
+    missingFields,
   });
 });
 

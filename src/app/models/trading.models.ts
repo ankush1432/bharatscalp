@@ -7,6 +7,7 @@ export type Exchange = 'NSE' | 'BSE';
 export type LeverageMode = 'MIS_5X' | 'CNC_1X';
 export type TradeSide = 'BUY' | 'SELL';
 export type TradeStatus = 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'CLOSED_MANUAL';
+export type TradingMode = 'PAPER' | 'LIVE';
 
 export type ExpiryIndexGroup = 'NIFTY50' | 'FINNIFTY' | 'BANKNIFTY' | 'SENSEX';
 export type ChartInterval = '1m' | '5m' | '15m';
@@ -89,7 +90,7 @@ export interface MarketQuote {
   prevClose: number;
   change: number;
   changePct: number;
-  source: 'LIVE_YAHOO' | 'CACHED_FALLBACK';
+  source: 'LIVE_YAHOO' | 'SHOONYA_LIVE' | 'CACHED_FALLBACK';
   vwap: number;
   ema9: number;
   ema21: number;
@@ -108,7 +109,7 @@ export interface IndexBenchmark {
   price: number;
   change: number;
   changePct: number;
-  source: 'LIVE_YAHOO' | 'CACHED_FALLBACK';
+  source: 'LIVE_YAHOO' | 'SHOONYA_LIVE' | 'CACHED_FALLBACK';
 }
 
 export interface MarketSessionInfo {

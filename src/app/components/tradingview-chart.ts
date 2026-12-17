@@ -84,9 +84,20 @@ interface CrosshairOhlc {
                 {{ q.change >= 0 ? '+' : '' }}{{ q.changePct | number: '1.2-2' }}%
               </span>
               <span class="text-[11px] text-slate-500">
-                {{ q.exchange }} · {{ q.sector }} · {{ q.source === 'LIVE_YAHOO' ? 'Live Feed' : 'Paper Feed' }}
+                {{ q.exchange }} · {{ q.sector }} ·
+                {{
+                  q.source === 'SHOONYA_LIVE'
+                    ? 'Shoonya Live'
+                    : q.source === 'LIVE_YAHOO'
+                      ? 'Live Market Feed'
+                      : 'Offline Simulator'
+                }}
               </span>
             </div>
+          } @else {
+            <span class="text-xs text-amber-700 font-medium">
+              Awaiting Live NSE/BSE Chart Feed
+            </span>
           }
         </div>
 
@@ -239,8 +250,32 @@ interface CrosshairOhlc {
         @if (loadingCandles()) {
           <div class="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-slate-950/30">
             <span class="rounded-md bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-200">
-              Loading {{ interval() }} candles...
+              Loading {{ interval() }} live candles...
             </span>
+          </div>
+        } @else if (!hasCandles()) {
+          <div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 px-6 text-center bg-slate-950/80">
+            <mat-icon class="!text-[28px] !w-7 !h-7 text-amber-400">signal_wifi_off</mat-icon>
+            <div class="max-w-md space-y-1">
+              <div class="text-xs font-semibold text-slate-100">
+                Live NSE/BSE OHLCV Chart Unavailable
+              </div>
+              <p class="text-[11px] text-slate-400 leading-relaxed">
+                {{
+                  engine.chartFeedError() ||
+                    engine.feedError() ||
+                    'Waiting for Express backend (/api/market/candles) to stream real NSE/BSE prices.'
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              (click)="retryLiveChart()"
+              class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+            >
+              <mat-icon class="!text-[15px] !w-3.5 !h-3.5">refresh</mat-icon>
+              <span>Retry Live Feed</span>
+            </button>
           </div>
         }
 
@@ -306,8 +341,10 @@ export class TradingViewChart implements AfterViewInit {
   private activePriceLines: IPriceLine[] = [];
   private resizeObserver: ResizeObserver | null = null;
   private candleCache = new Map<string, OhlcvCandle[]>();
+  private candlePollHandle: ReturnType<typeof setInterval> | null = null;
 
   readonly activeQuote = this.engine.activeChartQuote;
+  readonly hasCandles = computed(() => this.loadedCandles().length > 0);
 
   readonly currentLtp = computed(() => {
     const sym = this.engine.activeChartSymbol();
@@ -373,7 +410,12 @@ export class TradingViewChart implements AfterViewInit {
       const sym = this.engine.activeChartSymbol();
       const tf = this.interval();
       const quote = this.activeQuote();
-      if (!this.isBrowser || !sym) return;
+      if (!this.isBrowser) return;
+
+      if (!sym) {
+        this.loadedCandles.set([]);
+        return;
+      }
 
       if (tf === '5m' && quote?.candles && quote.candles.length > 0) {
         this.candleCache.set(`${sym}:5m`, quote.candles);
@@ -394,6 +436,8 @@ export class TradingViewChart implements AfterViewInit {
           if (this.engine.activeChartSymbol() === sym && this.interval() === tf) {
             this.loadedCandles.set(candles);
           }
+        } else if (this.engine.activeChartSymbol() === sym && this.interval() === tf && !cached) {
+          this.loadedCandles.set([]);
         }
         this.loadingCandles.set(false);
       });
@@ -416,7 +460,11 @@ export class TradingViewChart implements AfterViewInit {
     // Re-populate full candles + indicators when loadedCandles updates
     effect(() => {
       const candles = this.loadedCandles();
-      if (!this.candleSeries || candles.length === 0) return;
+      if (!this.candleSeries) return;
+      if (candles.length === 0) {
+        this.clearChartData();
+        return;
+      }
       this.applyCandlesToChart(candles);
     });
 
@@ -511,7 +559,19 @@ export class TradingViewChart implements AfterViewInit {
   ngAfterViewInit(): void {
     if (!this.isBrowser || !this.chartHostRef) return;
     this.initTradingViewChart(this.chartHostRef.nativeElement);
+    this.candlePollHandle = setInterval(() => {
+      const sym = this.engine.activeChartSymbol();
+      const tf = this.interval();
+      if (!sym || !this.engine.liveFeedReady()) return;
+      void this.engine.fetchChartCandles(sym, tf).then((candles) => {
+        if (candles.length > 0 && this.engine.activeChartSymbol() === sym && this.interval() === tf) {
+          this.candleCache.set(`${sym}:${tf}`, candles);
+          this.loadedCandles.set(candles);
+        }
+      });
+    }, 12000);
     this.destroyRef.onDestroy(() => {
+      if (this.candlePollHandle) clearInterval(this.candlePollHandle);
       this.resizeObserver?.disconnect();
       this.chart?.remove();
       this.chart = null;
@@ -527,6 +587,22 @@ export class TradingViewChart implements AfterViewInit {
 
   setTimeframe(tf: ChartInterval): void {
     this.interval.set(tf);
+  }
+
+  retryLiveChart(): void {
+    void this.engine.refreshMarketFeed();
+    const sym = this.engine.activeChartSymbol();
+    const tf = this.interval();
+    if (sym) {
+      this.loadingCandles.set(true);
+      void this.engine.fetchChartCandles(sym, tf).then((candles) => {
+        if (candles.length > 0) {
+          this.candleCache.set(`${sym}:${tf}`, candles);
+          this.loadedCandles.set(candles);
+        }
+        this.loadingCandles.set(false);
+      });
+    }
   }
 
   private initTradingViewChart(container: HTMLDivElement): void {
@@ -676,6 +752,15 @@ export class TradingViewChart implements AfterViewInit {
     ema9: [],
     ema21: [],
   };
+
+  private clearChartData(): void {
+    this.candleSeries?.setData([]);
+    this.volumeSeries?.setData([]);
+    this.vwapSeries?.setData([]);
+    this.ema9Series?.setData([]);
+    this.ema21Series?.setData([]);
+    untracked(() => this.hudOhlc.set(null));
+  }
 
   private applyCandlesToChart(candles: OhlcvCandle[]): void {
     if (!this.candleSeries || !this.chart) return;

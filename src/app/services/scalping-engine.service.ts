@@ -1,6 +1,6 @@
 import {computed, DestroyRef, inject, Injectable, PLATFORM_ID, signal} from '@angular/core';
 import {isPlatformBrowser} from '@angular/common';
-import {HttpClient, HttpHeaders} from '@angular/common/http';
+import {HttpClient, HttpErrorResponse, HttpHeaders} from '@angular/common/http';
 import {firstValueFrom} from 'rxjs';
 import {
   AdaptiveStrategy,
@@ -18,6 +18,7 @@ import {
   ScalpTrade,
   StrategyId,
   StrategySignal,
+  TradingMode,
 } from '../models/trading.models';
 import {FirebaseTradingService} from './firebase-trading.service';
 import {
@@ -43,22 +44,29 @@ export class ScalpingEngineService {
   readonly lastFetchedAt = signal<string | null>(null);
   readonly loadingFeed = signal<boolean>(false);
   readonly feedError = signal<string | null>(null);
+  readonly liveFeedReady = signal<boolean>(false);
+  readonly paperSimulatorActive = signal<boolean>(false);
+  readonly chartFeedError = signal<string | null>(null);
+  readonly tradingMode = signal<TradingMode>('PAPER');
+  readonly backendBaseUrl = signal<string>('');
   readonly isExecutingTrade = signal<boolean>(false);
   readonly syncingCapital = signal<boolean>(false);
   readonly brokerCapitalMessage = signal<string | null>(null);
   readonly lastBotActionMessage = signal<string>(
-    'Press Start Auto-Bot to connect NSE/BSE feeds, scan all 4 strategies, and manage up to 3 scalps/day at 1:2 RR.',
+    'Select Paper or Live Mode, verify live NSE/BSE feed, then press Start Auto-Bot to monitor setups.',
   );
   readonly shoonyaStatus = signal<{
     broker: string;
     configured: boolean;
     mode: 'LIVE_READY' | 'PAPER_ONLY';
     maskedUserId: string | null;
+    missingFields?: string[];
   }>({
     broker: 'Shoonya (Finvasia)',
     configured: false,
     mode: 'PAPER_ONLY',
     maskedUserId: null,
+    missingFields: [],
   });
 
   readonly selectedChartSymbol = signal<string>('');
@@ -383,10 +391,6 @@ export class ScalpingEngineService {
   constructor() {
     if (this.isBrowser) {
       this.restoreLocalState();
-      this.applyMarketFeed(buildClientMarketFeed());
-      const fallbackNews = buildClientNewsFeed();
-      this.marketNews.set(fallbackNews.news);
-      this.marketNewsBias.set(fallbackNews.marketBias);
       void this.refreshMarketFeed();
       void this.refreshMarketNews();
       void this.refreshBrokerStatus();
@@ -399,6 +403,111 @@ export class ScalpingEngineService {
     }
   }
 
+  private apiUrl(path: string): string {
+    const base = this.backendBaseUrl().trim().replace(/\/+$/, '');
+    return base ? `${base}${path}` : path;
+  }
+
+  private extractHttpError(err: unknown, contextLabel: string): string {
+    if (err instanceof HttpErrorResponse) {
+      if (err.status === 0) {
+        return `${contextLabel} unreachable (network/CORS or backend offline). Start Express server ("npm run dev" on localhost:3000) or set Backend URL.`;
+      }
+      if (typeof err.error === 'string' && err.error.trim().startsWith('<')) {
+        return `${contextLabel} hit static hosting HTML instead of Express API (404/SPA fallback). Set Backend URL to your Express server (e.g. http://localhost:3000 or Cloud Run URL).`;
+      }
+      if (err.status === 404) {
+        return `${contextLabel} returned 404 (no backend /api route on this host). Configure Backend Server URL below.`;
+      }
+      if (err.error && typeof err.error === 'object' && 'error' in err.error) {
+        const msg = (err.error as {error?: unknown}).error;
+        if (typeof msg === 'string' && msg.trim().length > 0) {
+          return msg.trim();
+        }
+      }
+      if (typeof err.message === 'string' && err.message.trim().length > 0) {
+        return `${contextLabel}: ${err.message}`;
+      }
+    }
+    if (err instanceof Error && err.message.trim().length > 0) {
+      return err.message;
+    }
+    return `${contextLabel} failed.`;
+  }
+
+  setTradingMode(mode: TradingMode): void {
+    this.tradingMode.set(mode);
+    if (this.isBrowser) {
+      try {
+        localStorage.setItem('bharatscalp_trading_mode', mode);
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+    if (mode === 'LIVE') {
+      this.paperSimulatorActive.set(false);
+      if (!this.liveFeedReady()) {
+        void this.refreshMarketFeed();
+      }
+      void this.refreshBrokerStatus();
+      const status = this.shoonyaStatus();
+      if (!status.configured) {
+        this.lastBotActionMessage.set(
+          'LIVE Mode selected — Shoonya API keys not detected on active backend. Connect your Express backend with .env keys first.',
+        );
+      } else if (!this.fb.isAuthenticated()) {
+        this.lastBotActionMessage.set(
+          'LIVE Mode selected — Sign in with Google to authorize live Shoonya order execution.',
+        );
+      } else {
+        this.lastBotActionMessage.set(
+          `LIVE Mode (Shoonya ${status.maskedUserId}) armed-ready. Real orders will route directly via Shoonya API.`,
+        );
+      }
+    } else {
+      this.lastBotActionMessage.set(
+        'PAPER Mode selected — Zero real broker orders will be placed. Using live NSE/BSE prices for virtual scalping.',
+      );
+    }
+  }
+
+  async setBackendBaseUrl(rawUrl: string): Promise<void> {
+    const cleaned = rawUrl.trim().replace(/\/+$/, '');
+    this.backendBaseUrl.set(cleaned);
+    if (this.isBrowser) {
+      try {
+        if (cleaned) {
+          localStorage.setItem('bharatscalp_backend_url', cleaned);
+        } else {
+          localStorage.removeItem('bharatscalp_backend_url');
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+    await Promise.all([this.refreshBrokerStatus(), this.refreshMarketFeed(), this.refreshMarketNews()]);
+  }
+
+  enableOfflinePaperSimulator(): void {
+    if (this.tradingMode() !== 'PAPER') {
+      this.lastBotActionMessage.set(
+        'Offline simulator is disabled in LIVE mode. Switch to Paper Mode or connect live NSE/BSE backend.',
+      );
+      return;
+    }
+    this.paperSimulatorActive.set(true);
+    this.liveFeedReady.set(false);
+    this.feedError.set(null);
+    this.chartFeedError.set(null);
+    this.applyMarketFeed(buildClientMarketFeed());
+    const fbNews = buildClientNewsFeed();
+    this.marketNews.set(fbNews.news);
+    this.marketNewsBias.set(fbNews.marketBias);
+    this.lastBotActionMessage.set(
+      'Offline Paper Simulator activated manually (virtual demo quotes/candles). Sync Live Feed anytime for real NSE/BSE prices.',
+    );
+  }
+
   async refreshBrokerStatus(): Promise<void> {
     try {
       const status = await firstValueFrom(
@@ -407,14 +516,32 @@ export class ScalpingEngineService {
           configured: boolean;
           mode: 'LIVE_READY' | 'PAPER_ONLY';
           maskedUserId: string | null;
-        }>('/api/broker/shoonya/status'),
+          missingFields?: string[];
+        }>(this.apiUrl('/api/broker/shoonya/status')),
       );
       this.shoonyaStatus.set(status);
-      if (status.configured && this.fb.isAuthenticated()) {
-        await this.syncCapitalFromBroker();
+      if (status.configured) {
+        if (this.fb.isAuthenticated()) {
+          await this.syncCapitalFromBroker();
+        } else {
+          this.brokerCapitalMessage.set(
+            `Shoonya bridge detected (${status.maskedUserId}). Sign in with Google to sync live Limits/capital.`,
+          );
+        }
+      } else if (status.missingFields && status.missingFields.length > 0) {
+        this.brokerCapitalMessage.set(
+          `Backend connected, missing .env keys: ${status.missingFields.join(', ')}.`,
+        );
       }
-    } catch {
-      // Keep default PAPER_ONLY status if running on static hosting
+    } catch (err) {
+      this.shoonyaStatus.set({
+        broker: 'Shoonya (Finvasia)',
+        configured: false,
+        mode: 'PAPER_ONLY',
+        maskedUserId: null,
+        missingFields: [],
+      });
+      this.brokerCapitalMessage.set(this.extractHttpError(err, 'Shoonya Status Bridge'));
     }
   }
 
@@ -436,7 +563,7 @@ export class ScalpingEngineService {
           availableCapital: number | null;
           message?: string;
           error?: string;
-        }>('/api/broker/shoonya/capital', {
+        }>(this.apiUrl('/api/broker/shoonya/capital'), {
           headers: new HttpHeaders({Authorization: `Bearer ${token}`}),
         }),
       );
@@ -445,14 +572,16 @@ export class ScalpingEngineService {
         await this.fb.updateBotSettings({capital: Math.round(resp.availableCapital)});
         this.brokerCapitalMessage.set(`Synced ₹${resp.availableCapital.toFixed(0)} from Shoonya.`);
       } else if (!resp.configured) {
-        this.brokerCapitalMessage.set('Shoonya secrets pending — using ₹2,000 Paper Capital.');
+        this.brokerCapitalMessage.set(
+          'Shoonya .env secrets not loaded on active backend — check Backend URL or .env.',
+        );
       } else {
         this.brokerCapitalMessage.set(
-          resp.error ?? `Broker balance ₹${resp.availableCapital ?? 0} fetched.`,
+          resp.error ?? `Shoonya balance ₹${resp.availableCapital ?? 0} fetched (min ₹500 to auto-apply).`,
         );
       }
-    } catch {
-      this.brokerCapitalMessage.set('Could not reach Shoonya Limits API right now.');
+    } catch (err) {
+      this.brokerCapitalMessage.set(this.extractHttpError(err, 'Shoonya Limits API'));
     } finally {
       this.syncingCapital.set(false);
     }
@@ -461,7 +590,7 @@ export class ScalpingEngineService {
   private startLoops(): void {
     this.pollHandle = setInterval(() => {
       void this.refreshMarketFeed();
-    }, 15000);
+    }, 8000);
 
     this.newsPollHandle = setInterval(() => {
       void this.refreshMarketNews();
@@ -475,6 +604,14 @@ export class ScalpingEngineService {
   private restoreLocalState(): void {
     if (!this.isBrowser) return;
     try {
+      const modeRaw = localStorage.getItem('bharatscalp_trading_mode');
+      if (modeRaw === 'PAPER' || modeRaw === 'LIVE') {
+        this.tradingMode.set(modeRaw);
+      }
+      const urlRaw = localStorage.getItem('bharatscalp_backend_url');
+      if (typeof urlRaw === 'string' && urlRaw.trim().length > 0) {
+        this.backendBaseUrl.set(urlRaw.trim().replace(/\/+$/, ''));
+      }
       const chRaw = localStorage.getItem('bharatscalp_50day_challenge');
       if (chRaw) {
         const parsed = JSON.parse(chRaw) as Partial<Challenge50DayState>;
@@ -541,17 +678,15 @@ export class ScalpingEngineService {
           news: MarketNewsItem[];
           marketBias: NewsSentiment;
           aiPowered: boolean;
-        }>('/api/market/news'),
+        }>(this.apiUrl('/api/market/news')),
       );
       if (Array.isArray(resp?.news) && resp.news.length > 0) {
         this.marketNews.set(resp.news);
         this.marketNewsBias.set(resp.marketBias ?? 'NEUTRAL');
         this.newsAiPowered.set(Boolean(resp.aiPowered));
-      } else {
-        throw new Error('Static hosting fallback');
       }
     } catch {
-      if (this.marketNews().length === 0) {
+      if (this.paperSimulatorActive() && this.marketNews().length === 0) {
         const fbNews = buildClientNewsFeed();
         this.marketNews.set(fbNews.news);
         this.marketNewsBias.set(fbNews.marketBias);
@@ -570,20 +705,21 @@ export class ScalpingEngineService {
       let aiPowered = false;
       try {
         const resp = await firstValueFrom(
-          this.http.post<{item: MarketNewsItem; aiPowered: boolean}>('/api/market/analyze-news', {
-            headline: clean,
-          }),
+          this.http.post<{item: MarketNewsItem; aiPowered: boolean}>(
+            this.apiUrl('/api/market/analyze-news'),
+            {headline: clean},
+          ),
         );
         if (resp?.item?.title) {
           item = resp.item;
           aiPowered = Boolean(resp.aiPowered);
         }
       } catch {
-        // Fallback to client analyzer when hosted statically without Express /api
+        // Fallback to local headline classifier if backend /api route isn't reachable
       }
 
       if (!item) {
-        item = analyzeClientNewsHeadline(clean, 'Breaking News Paper Desk');
+        item = analyzeClientNewsHeadline(clean, 'Breaking News Desk');
       }
 
       this.marketNews.update((prev) => [item, ...prev].slice(0, 10));
@@ -665,7 +801,7 @@ export class ScalpingEngineService {
       let evolved: AdaptiveStrategy | null = null;
       try {
         const resp = await firstValueFrom(
-          this.http.post<{strategy: AdaptiveStrategy}>('/api/ai/evolve-strategy', {
+          this.http.post<{strategy: AdaptiveStrategy}>(this.apiUrl('/api/ai/evolve-strategy'), {
             regime,
             failedStrategyId: failedId,
             failedStrategyName: failedName,
@@ -831,8 +967,12 @@ export class ScalpingEngineService {
     this.loadingFeed.set(true);
     this.feedError.set(null);
     try {
-      const data = await firstValueFrom(this.http.get<MarketFeedResponse>('/api/market/quotes'));
+      const data = await firstValueFrom(
+        this.http.get<MarketFeedResponse>(this.apiUrl('/api/market/quotes')),
+      );
       if (Array.isArray(data?.quotes) && data.quotes.length > 0 && data.session) {
+        this.liveFeedReady.set(true);
+        this.paperSimulatorActive.set(false);
         this.applyMarketFeed(data);
         const updatedPrices: Record<string, number> = {...this.liveTickPrices()};
         for (const q of data.quotes) {
@@ -840,10 +980,12 @@ export class ScalpingEngineService {
         }
         this.liveTickPrices.set(updatedPrices);
       } else {
-        this.applyMarketFeed(buildClientMarketFeed());
+        this.liveFeedReady.set(false);
+        this.feedError.set('Upstream feed returned empty NSE/BSE quotes.');
       }
-    } catch {
-      this.applyMarketFeed(buildClientMarketFeed());
+    } catch (err) {
+      this.liveFeedReady.set(false);
+      this.feedError.set(this.extractHttpError(err, 'Live NSE/BSE Feed'));
     } finally {
       this.loadingFeed.set(false);
     }
@@ -854,24 +996,28 @@ export class ScalpingEngineService {
   }
 
   async fetchChartCandles(symbol: string, interval: ChartInterval): Promise<OhlcvCandle[]> {
+    this.chartFeedError.set(null);
     try {
       const resp = await firstValueFrom(
         this.http.get<{candles: OhlcvCandle[]}>(
-          `/api/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${interval}`,
+          this.apiUrl(`/api/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${interval}`),
         ),
       );
       if (Array.isArray(resp?.candles) && resp.candles.length > 0) {
         return resp.candles;
       }
-    } catch {
-      // Fallback cleanly to client candles when backend /api route isn't running
+      this.chartFeedError.set(`No live ${interval} OHLCV candles returned for ${symbol}.`);
+    } catch (err) {
+      if (this.tradingMode() === 'PAPER' && this.paperSimulatorActive()) {
+        const quote = this.quotes().find((q) => q.symbol === symbol);
+        if (interval === '5m' && quote?.candles && quote.candles.length > 0) {
+          return quote.candles;
+        }
+        return buildClientChartCandles(symbol, interval, quote?.price ?? 250);
+      }
+      this.chartFeedError.set(this.extractHttpError(err, `${symbol} ${interval} Chart Feed`));
     }
-
-    const quote = this.quotes().find((q) => q.symbol === symbol);
-    if (interval === '5m' && quote?.candles && quote.candles.length > 0) {
-      return quote.candles;
-    }
-    return buildClientChartCandles(symbol, interval, quote?.price ?? 250);
+    return [];
   }
 
   computeTradePlan(
@@ -969,6 +1115,40 @@ export class ScalpingEngineService {
     const cfg = this.fb.botConfig();
     const nextState = !(cfg.botConnected && cfg.autoTradeEnabled);
 
+    if (nextState) {
+      if (this.tradingMode() === 'LIVE') {
+        if (!this.liveFeedReady()) {
+          await this.refreshMarketFeed();
+        }
+        if (!this.liveFeedReady()) {
+          this.lastBotActionMessage.set(
+            `Cannot start LIVE Auto-Bot: ${this.feedError() ?? 'Live NSE/BSE feed not connected.'}`,
+          );
+          return;
+        }
+        if (!this.shoonyaStatus().configured) {
+          this.lastBotActionMessage.set(
+            'Cannot start LIVE Auto-Bot: Shoonya API credentials are not configured on backend. Check Shoonya Bridge or switch to Paper Mode.',
+          );
+          return;
+        }
+        if (!this.fb.isAuthenticated()) {
+          this.lastBotActionMessage.set(
+            'Cannot start LIVE Auto-Bot: Sign in with Google first to authorize Shoonya order execution.',
+          );
+          return;
+        }
+      } else if (!this.liveFeedReady() && !this.paperSimulatorActive()) {
+        await this.refreshMarketFeed();
+        if (!this.liveFeedReady()) {
+          this.lastBotActionMessage.set(
+            'Live market feed offline. Connect your Express backend or click "Use Offline Simulator" in Paper Mode.',
+          );
+          return;
+        }
+      }
+    }
+
     try {
       await this.fb.updateBotSettings({
         botConnected: nextState,
@@ -981,22 +1161,22 @@ export class ScalpingEngineService {
     if (nextState) {
       await Promise.all([this.refreshMarketFeed(), this.refreshMarketNews()]);
       const tradingCap = this.effectiveCapital();
+      const modeTag = this.tradingMode() === 'LIVE' ? 'LIVE Shoonya' : 'PAPER';
       if (this.activeExpiryMode()) {
         this.lastBotActionMessage.set(
-          `Auto-Bot started (Day ${this.challengeProgress().currentDay}/50 · ₹${tradingCap} Capital). Expiry Mode (${this.activeExpiryLabel()}) scanning Call & Put + Live News...`,
+          `Auto-Bot Armed [${modeTag}] (Day ${this.challengeProgress().currentDay}/50 · ₹${tradingCap}). Monitoring ${this.activeExpiryLabel()} for Score >= 80 BUY/SELL breakout (no blind entry).`,
         );
       } else {
         const topSymbols = this.top5EquityPicks()
           .map((p) => p.quote.symbol.replace('.NS', '').replace('.BO', ''))
           .join(', ');
         this.lastBotActionMessage.set(
-          `Auto-Bot started (Day ${this.challengeProgress().currentDay}/50 · ₹${tradingCap} Compounded Capital). Top 5 picks: ${topSymbols} · Regime: ${this.marketRegimeLabel()}.`,
+          `Auto-Bot Armed [${modeTag}] (Day ${this.challengeProgress().currentDay}/50 · ₹${tradingCap}). Scanning ${topSymbols || 'NSE/BSE'} — waiting for Score >= 80 BUY/SELL signal (use Execute 1:2 Setup for manual entry).`,
         );
       }
-      await this.tryAutoExecuteBestSetup();
     } else {
       this.lastBotActionMessage.set(
-        'Auto-Bot paused. Open positions continue displaying live P&L until squared off.',
+        'Auto-Bot paused. Open positions continue monitoring live LTP until Stop-Loss, 1:2 Target, or manual Square Off.',
       );
     }
   }
@@ -1010,13 +1190,35 @@ export class ScalpingEngineService {
       return;
     }
 
+    if (!this.liveFeedReady() && !(this.tradingMode() === 'PAPER' && this.paperSimulatorActive())) {
+      this.lastBotActionMessage.set(
+        'Live NSE/BSE feed is not connected yet. Connect Express backend or enable Offline Paper Simulator.',
+      );
+      return;
+    }
+
+    if (this.tradingMode() === 'LIVE') {
+      if (!this.shoonyaStatus().configured) {
+        this.lastBotActionMessage.set(
+          'LIVE Mode blocked: Shoonya API credentials not active on backend. Switch to Paper Mode or connect .env backend.',
+        );
+        return;
+      }
+      if (!this.fb.isAuthenticated()) {
+        this.lastBotActionMessage.set(
+          'LIVE Mode blocked: Sign in with Google first to authorize real Shoonya execution.',
+        );
+        return;
+      }
+    }
+
     const tradingCap = this.effectiveCapital();
     const activeCandidates = this.rankedSetups();
     const allTop5 = this.top5EquityPicks();
     const quotePool = this.quotes();
 
     if (quotePool.length === 0) {
-      this.lastBotActionMessage.set('Waiting for NSE/BSE market quotes before placing a trade.');
+      this.lastBotActionMessage.set('Waiting for live NSE/BSE market quotes before placing a trade.');
       return;
     }
 
@@ -1090,31 +1292,48 @@ export class ScalpingEngineService {
 
     this.isExecutingTrade.set(true);
     try {
-      let brokerNote = 'Paper/Firestore Mode';
-      const status = this.shoonyaStatus();
-      if (status.configured && this.fb.isAuthenticated()) {
+      let brokerNote = 'Paper Mode (Virtual)';
+      if (this.tradingMode() === 'LIVE') {
         const token = await this.fb.getIdToken();
-        if (token) {
-          try {
-            const brokerResp = await firstValueFrom(
-              this.http.post<{executedMode: string; brokerOrderId: string | null; message?: string}>(
-                '/api/broker/shoonya/order',
-                {
-                  symbol: selected.quote.symbol,
-                  exchange: selected.quote.exchange,
-                  side: plan.side,
-                  quantity: plan.quantity,
-                  leverageMode: this.fb.botConfig().leverageMode,
-                },
-                {headers: new HttpHeaders({Authorization: `Bearer ${token}`})},
-              ),
+        if (!token) {
+          this.lastBotActionMessage.set(
+            'LIVE Order blocked: Google authentication token missing. Sign in again.',
+          );
+          return;
+        }
+        try {
+          const brokerResp = await firstValueFrom(
+            this.http.post<{
+              executedMode: string;
+              brokerOrderId: string | null;
+              message?: string;
+              error?: string;
+            }>(
+              this.apiUrl('/api/broker/shoonya/order'),
+              {
+                symbol: selected.quote.symbol,
+                exchange: selected.quote.exchange,
+                side: plan.side,
+                quantity: plan.quantity,
+                leverageMode: this.fb.botConfig().leverageMode,
+              },
+              {headers: new HttpHeaders({Authorization: `Bearer ${token}`})},
+            ),
+          );
+          if (brokerResp.executedMode !== 'SHOONYA_LIVE') {
+            this.lastBotActionMessage.set(
+              `LIVE Order rejected: ${brokerResp.error ?? brokerResp.message ?? 'Backend is running in Paper mode.'}`,
             );
-            brokerNote = brokerResp.brokerOrderId
-              ? `Shoonya Order #${brokerResp.brokerOrderId}`
-              : brokerResp.executedMode;
-          } catch {
-            brokerNote = 'Paper Fallback';
+            return;
           }
+          brokerNote = brokerResp.brokerOrderId
+            ? `Shoonya Live #${brokerResp.brokerOrderId}`
+            : 'Shoonya Live';
+        } catch (err) {
+          this.lastBotActionMessage.set(
+            `LIVE Shoonya Order Failed (not placed in Paper): ${this.extractHttpError(err, 'Shoonya Order API')}`,
+          );
+          return;
         }
       }
 
@@ -1159,7 +1378,15 @@ export class ScalpingEngineService {
     if (this.dailyCapReached()) return;
     if (this.openTrades().length > 0) return;
 
-    await this.executeBestSetupNow();
+    const qualified = this.rankedSetups().find(
+      (item) =>
+        item.plan.affordableInCapital &&
+        item.signal.direction !== 'NEUTRAL' &&
+        item.signal.score >= 80,
+    );
+    if (!qualified) return;
+
+    await this.executeBestSetupNow(qualified.quote.symbol, qualified.signal.strategyId);
   }
 
   private runAutomationTick(): void {
@@ -1170,38 +1397,37 @@ export class ScalpingEngineService {
 
     this.tickCounter++;
 
-    // Advance micro-ticks on open trade symbols and the active TradingView chart symbol
-    // so SL, 1:2 Target, and live candlestick movement stay responsive every 2 seconds
     const updatedPrices: Record<string, number> = {...this.liveTickPrices()};
-    for (const trade of open) {
-      const current = updatedPrices[trade.symbol] ?? trade.entryPrice;
-      const quote = this.quotes().find((q) => q.symbol === trade.symbol);
-      const stepScale = Math.max(0.05, (quote?.atr ?? current * 0.003) * 0.18);
-      const bestScore = quote?.bestSignal.score ?? 75;
-      const bias = trade.side === 'BUY' ? (bestScore > 72 ? 0.58 : 0.45) : bestScore > 72 ? 0.42 : 0.55;
-      const rand = (Math.sin(this.tickCounter * 1.7 + current) + 1) / 2;
-      const delta = (rand < bias ? 1 : -1) * stepScale;
-      const nextPrice = Number(Math.max(1, current + delta).toFixed(2));
-      updatedPrices[trade.symbol] = nextPrice;
-    }
-
-    if (chartSym && !open.some((t) => t.symbol === chartSym)) {
-      const chartQuote = this.quotes().find((q) => q.symbol === chartSym);
-      if (chartQuote) {
-        const current = updatedPrices[chartSym] ?? chartQuote.price;
-        const step = Math.max(0.05, chartQuote.price * 0.0006);
-        const wave = Math.sin(this.tickCounter * 1.3 + chartQuote.price) * step;
-        const bounded = Math.min(
-          chartQuote.price * 1.0035,
-          Math.max(chartQuote.price * 0.9965, current + wave),
-        );
-        updatedPrices[chartSym] = Number(Math.max(1, bounded).toFixed(2));
+    if (this.tradingMode() === 'PAPER' && this.paperSimulatorActive()) {
+      for (const trade of open) {
+        const current = updatedPrices[trade.symbol] ?? trade.entryPrice;
+        const quote = this.quotes().find((q) => q.symbol === trade.symbol);
+        const stepScale = Math.max(0.05, (quote?.atr ?? current * 0.003) * 0.18);
+        const bestScore = quote?.bestSignal.score ?? 75;
+        const bias = trade.side === 'BUY' ? (bestScore > 72 ? 0.58 : 0.45) : bestScore > 72 ? 0.42 : 0.55;
+        const rand = (Math.sin(this.tickCounter * 1.7 + current) + 1) / 2;
+        const delta = (rand < bias ? 1 : -1) * stepScale;
+        const nextPrice = Number(Math.max(1, current + delta).toFixed(2));
+        updatedPrices[trade.symbol] = nextPrice;
       }
+
+      if (chartSym && !open.some((t) => t.symbol === chartSym)) {
+        const chartQuote = this.quotes().find((q) => q.symbol === chartSym);
+        if (chartQuote) {
+          const current = updatedPrices[chartSym] ?? chartQuote.price;
+          const step = Math.max(0.05, chartQuote.price * 0.0006);
+          const wave = Math.sin(this.tickCounter * 1.3 + chartQuote.price) * step;
+          const bounded = Math.min(
+            chartQuote.price * 1.0035,
+            Math.max(chartQuote.price * 0.9965, current + wave),
+          );
+          updatedPrices[chartSym] = Number(Math.max(1, bounded).toFixed(2));
+        }
+      }
+      this.liveTickPrices.set(updatedPrices);
     }
 
-    this.liveTickPrices.set(updatedPrices);
-
-    // Check Auto Stop-Loss and Auto 1:2 Target execution
+    // Check Auto Stop-Loss and Auto 1:2 Target execution against live LTP
     for (const trade of open) {
       const ltp = updatedPrices[trade.symbol] ?? trade.entryPrice;
       if (trade.side === 'BUY') {
@@ -1219,7 +1445,7 @@ export class ScalpingEngineService {
       }
     }
 
-    // If auto-mode is armed, no open trade, and daily cap not hit, trigger next scalp after brief cooldown
+    // If auto-mode is armed, no open trade, and daily cap not hit, scan for Score >= 80 BUY/SELL setup
     if (
       cfg.botConnected &&
       cfg.autoTradeEnabled &&
