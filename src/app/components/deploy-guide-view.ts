@@ -16,7 +16,7 @@ interface DeployStep {
     <div class="space-y-8 max-w-4xl">
       <div class="border-b border-slate-200 pb-6 space-y-2">
         <p class="text-xs font-medium text-emerald-700">
-          Firebase Project: macro-coder-mv85f · Shoonya API &amp; GitHub CI/CD Ready
+          Firebase Project: bharatscalp-live · Shoonya API &amp; GitHub CI/CD Ready
         </p>
         <h1 class="font-display text-2xl md:text-3xl font-bold tracking-tight text-slate-900">
           Shoonya API Setup &amp; Step-by-Step Firebase Hosting Guide
@@ -101,10 +101,10 @@ export class DeployGuideView {
   readonly steps: DeployStep[] = [
     {
       number: '01',
-      title: 'Node.js & Firebase CLI Install Karein',
+      title: 'Node.js 22+ & Firebase CLI Install Karein',
       summary:
-        'Apne computer/terminal me Firebase CLI install karein aur usi Google account se login karein jisme aapka project (macro-coder-mv85f) bana hai.',
-      command: 'npm install -g firebase-tools\nfirebase login',
+        'Firebase CLI v16+ ke liye Node.js >=22.0.0 zaroori hai. Apne computer/terminal me Firebase CLI install karein aur bharatscalp-live account se login karein.',
+      command: 'node -v   # >= v22.0.0\nnpm install -g firebase-tools\nfirebase login',
     },
     {
       number: '02',
@@ -117,23 +117,23 @@ export class DeployGuideView {
       number: '03',
       title: 'Firebase Hosting par Live Deploy Karein',
       summary:
-        'firebase.json aur .firebaserc pehle se ready hain. Sirf ye command chalate hi app https://macro-coder-mv85f.web.app par live ho jayegi:',
-      command: 'firebase deploy --only hosting,firestore:rules --project macro-coder-mv85f',
+        'firebase.json aur .firebaserc pehle se ready hain. Sirf ye command chalate hi app https://bharatscalp-live.web.app par live ho jayegi:',
+      command: 'firebase deploy --only hosting,firestore:rules --project bharatscalp-live',
     },
     {
       number: '04',
-      title: 'GitHub Push se Automatic Deploy Setup Karein',
+      title: 'GitHub Push se Automatic Deploy (Node 22 Set Karein)',
       summary:
-        'Ek baar ye command chalayein aur code ko GitHub main branch par push karein. Uske baad har git push par GitHub Actions khud build aur deploy karega:',
+        '.github/workflows/firebase-hosting-*.yml me actions/setup-node@v4 ke saath node-version: "22" zaroor set karein taaki Firebase CLI v16 Node 20 par fail na ho:',
       command:
-        'firebase init hosting:github --project macro-coder-mv85f\ngit add .\ngit commit -m "Deploy BharatScalp"\ngit push -u origin main',
+        'uses: actions/setup-node@v4\nwith:\n  node-version: "22"',
     },
     {
       number: '05',
       title: 'Google Login Domain Whitelist Karein',
       summary:
-        'Firebase Console -> Authentication -> Settings -> Authorized domains me check karein ki macro-coder-mv85f.web.app added hai taaki live URL par Google Login kaam kare.',
-      command: 'https://console.firebase.google.com/project/macro-coder-mv85f/authentication/settings',
+        'Firebase Console -> Authentication -> Settings -> Authorized domains me check karein ki bharatscalp-live.web.app added hai taaki live URL par Google Login kaam kare.',
+      command: 'https://console.firebase.google.com/project/bharatscalp-live/authentication/settings',
     },
   ];
 
