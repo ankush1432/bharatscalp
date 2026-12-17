@@ -1434,19 +1434,60 @@ interface ShoonyaCredentials {
   vc: string;
   apiKey: string;
   imei: string;
+  accessToken: string;
+  hasQuickAuthCreds: boolean;
 }
 
 function getShoonyaCredentials(): ShoonyaCredentials | null {
-  const uid = (process.env['SHOONYA_USER_ID']?.trim() ?? '').toUpperCase();
+  const rawUid = (
+    process.env['SHOONYA_USER_ID']?.trim() ||
+    process.env['SHOONYA_CLIENT_ID']?.trim() ||
+    ''
+  ).toUpperCase();
+  const uid = rawUid.replace(/_U$/i, '');
   const pwd = process.env['SHOONYA_PASSWORD']?.trim() ?? '';
   const factor2 = process.env['SHOONYA_TOTP_OR_DOB']?.trim() ?? '';
-  const vc = (process.env['SHOONYA_VENDOR_CODE']?.trim() ?? '').toUpperCase();
-  const apiKey = process.env['SHOONYA_API_KEY']?.trim() ?? '';
+  const explicitClientId = (
+    process.env['SHOONYA_CLIENT_ID']?.trim() ||
+    process.env['SHOONYA_VENDOR_CODE']?.trim() ||
+    ''
+  ).toUpperCase();
+  const vc = explicitClientId || (rawUid.endsWith('_U') ? rawUid : uid ? `${uid}_U` : '');
+  const apiKey = (
+    process.env['SHOONYA_API_KEY']?.trim() ||
+    process.env['SHOONYA_SECRET_CODE']?.trim() ||
+    ''
+  );
   const imei = process.env['SHOONYA_IMEI']?.trim() || 'abc1234';
-  if (!uid || !pwd || !factor2 || !vc || !apiKey) {
+  const accessToken = process.env['SHOONYA_ACCESS_TOKEN']?.trim() ?? '';
+
+  if (uid && accessToken) {
+    return {
+      uid,
+      pwd,
+      factor2,
+      vc,
+      apiKey,
+      imei,
+      accessToken,
+      hasQuickAuthCreds: Boolean(pwd && factor2 && apiKey),
+    };
+  }
+
+  if (!uid || !vc || !apiKey) {
     return null;
   }
-  return {uid, pwd, factor2, vc, apiKey, imei};
+
+  return {
+    uid,
+    pwd,
+    factor2,
+    vc,
+    apiKey,
+    imei,
+    accessToken: '',
+    hasQuickAuthCreds: Boolean(pwd && factor2),
+  };
 }
 
 function sha256Hex(value: string): string {
@@ -1526,27 +1567,48 @@ function resolveShoonyaFactor2(rawFactor2: string): string {
 }
 
 const SHOONYA_API_BASE = 'https://api.shoonya.com/NorenWClientAPI';
-let cachedShoonyaSession: {cacheKey: string; token: string; expiresAt: number} | null = null;
+const SHOONYA_OAUTH_BASE = 'https://api.shoonya.com/OAuthlogin/authorize/oauth';
+
+interface ShoonyaSessionAuth {
+  cacheKey: string;
+  token: string;
+  authMode: 'BEARER' | 'JKEY';
+  uid: string;
+  actid: string;
+  expiresAt: number;
+}
+
+let cachedShoonyaSession: ShoonyaSessionAuth | null = null;
 
 async function postShoonyaEndpoint<T extends {stat?: string; emsg?: string}>(
   endpoint: string,
   payload: Record<string, unknown>,
-  token?: string,
+  auth?: {token: string; mode: 'BEARER' | 'JKEY'},
 ): Promise<{ok: true; data: T} | {ok: false; error: string}> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const body = token
-      ? `jData=${JSON.stringify(payload)}&jKey=${token}`
-      : `jData=${JSON.stringify(payload)}`;
+    const headers: Record<string, string> = {
+      'User-Agent': 'Mozilla/5.0',
+      Accept: 'application/json',
+    };
+    let body: string;
+    if (auth?.mode === 'BEARER') {
+      headers['Authorization'] = `Bearer ${auth.token}`;
+      headers['Content-Type'] = 'text/plain';
+      body = `jData=${JSON.stringify(payload)}`;
+    } else if (auth?.mode === 'JKEY') {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      body = `jData=${JSON.stringify(payload)}&jKey=${auth.token}`;
+    } else {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      body = `jData=${JSON.stringify(payload)}`;
+    }
+
     const resp = await fetch(`${SHOONYA_API_BASE}/${endpoint}`, {
       method: 'POST',
       signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': 'Mozilla/5.0',
-        Accept: 'application/json',
-      },
+      headers,
       body,
     });
     const rawText = await resp.text();
@@ -1570,27 +1632,99 @@ async function postShoonyaEndpoint<T extends {stat?: string; emsg?: string}>(
   }
 }
 
-async function loginShoonyaSession(
+function extractShoonyaAuthCode(rawInput: string): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('code=')) {
+    try {
+      const normalized = trimmed.startsWith('http') ? trimmed : `https://localhost/?${trimmed.replace(/^\?/, '')}`;
+      const url = new URL(normalized);
+      return url.searchParams.get('code')?.trim() ?? '';
+    } catch {
+      const match = trimmed.match(/[?&]code=([^&\s]+)/i);
+      return match ? decodeURIComponent(match[1]).trim() : '';
+    }
+  }
+  return trimmed;
+}
+
+async function exchangeShoonyaOAuthCode(
   creds: ShoonyaCredentials,
-  forceRefresh = false,
-): Promise<{ok: true; token: string} | {ok: false; error: string}> {
-  const cacheKey = `${creds.uid}|${creds.apiKey}`;
-  if (
-    !forceRefresh &&
-    cachedShoonyaSession &&
-    cachedShoonyaSession.cacheKey === cacheKey &&
-    cachedShoonyaSession.expiresAt > Date.now()
-  ) {
-    return {ok: true, token: cachedShoonyaSession.token};
+  rawCodeInput: string,
+): Promise<{ok: true; session: ShoonyaSessionAuth} | {ok: false; error: string}> {
+  const authCode = extractShoonyaAuthCode(rawCodeInput);
+  if (!authCode) {
+    return {ok: false, error: 'Missing Shoonya OAuth authorization code.'};
   }
 
+  const clientId = creds.vc.endsWith('_U') ? creds.vc : `${creds.uid}_U`;
+  const checksum = sha256Hex(`${clientId}${creds.apiKey}${authCode}`);
+
+  interface ShoonyaGenAcsResp {
+    stat?: string;
+    access_token?: string;
+    susertoken?: string;
+    uid?: string;
+    actid?: string;
+    emsg?: string;
+  }
+
+  let tokenResp = await postShoonyaEndpoint<ShoonyaGenAcsResp>('GenAcsTok', {
+    code: authCode,
+    checksum,
+  });
+
+  if (
+    tokenResp.ok &&
+    tokenResp.data.stat !== 'Ok' &&
+    (tokenResp.data.emsg ?? '').toLowerCase().includes('uid')
+  ) {
+    tokenResp = await postShoonyaEndpoint<ShoonyaGenAcsResp>('GenAcsTok', {
+      uid: creds.uid,
+      code: authCode,
+      checksum,
+      appkey: checksum,
+    });
+  }
+
+  if (!tokenResp.ok) {
+    return tokenResp;
+  }
+
+  const data = tokenResp.data;
+  const accessToken = data.access_token || data.susertoken;
+  if (data.stat !== 'Ok' || !accessToken) {
+    return {
+      ok: false,
+      error:
+        data.emsg ??
+        'Shoonya GenAcsTok failed. Verify Client ID (e.g. FA12345_U), Secret Code, Static IP whitelist, and use a fresh OAuth code.',
+    };
+  }
+
+  const session: ShoonyaSessionAuth = {
+    cacheKey: `${creds.uid}|${clientId}|${creds.apiKey}`,
+    token: accessToken,
+    authMode: 'BEARER',
+    uid: (data.uid ?? creds.uid).toUpperCase(),
+    actid: (data.actid ?? data.uid ?? creds.uid).toUpperCase(),
+    expiresAt: Date.now() + 12 * 60 * 60 * 1000,
+  };
+  cachedShoonyaSession = session;
+  return {ok: true, session};
+}
+
+async function attemptQuickAuth(
+  creds: ShoonyaCredentials,
+  vendorCode: string,
+): Promise<{ok: true; token: string} | {ok: false; error: string}> {
   const authPayload = {
     source: 'API',
     apkversion: '1.0.0',
     uid: creds.uid,
     pwd: sha256Hex(creds.pwd),
     factor2: resolveShoonyaFactor2(creds.factor2),
-    vc: creds.vc,
+    vc: vendorCode,
     appkey: sha256Hex(`${creds.uid}|${creds.apiKey}`),
     imei: creds.imei,
   };
@@ -1606,33 +1740,167 @@ async function loginShoonyaSession(
   if (loginJson.stat !== 'Ok' || !loginJson.susertoken) {
     return {ok: false, error: loginJson.emsg ?? 'Shoonya session authentication failed.'};
   }
+  return {ok: true, token: loginJson.susertoken};
+}
 
-  cachedShoonyaSession = {
+async function loginShoonyaSession(
+  creds: ShoonyaCredentials,
+  forceRefresh = false,
+): Promise<{ok: true; session: ShoonyaSessionAuth} | {ok: false; error: string}> {
+  if (creds.accessToken && !forceRefresh) {
+    return {
+      ok: true,
+      session: {
+        cacheKey: `${creds.uid}|ENV_TOKEN`,
+        token: creds.accessToken,
+        authMode: 'BEARER',
+        uid: creds.uid,
+        actid: creds.uid,
+        expiresAt: Date.now() + 12 * 60 * 60 * 1000,
+      },
+    };
+  }
+
+  const cacheKey = `${creds.uid}|${creds.vc}|${creds.apiKey}`;
+  if (
+    !forceRefresh &&
+    cachedShoonyaSession &&
+    cachedShoonyaSession.cacheKey === cacheKey &&
+    cachedShoonyaSession.expiresAt > Date.now()
+  ) {
+    return {ok: true, session: cachedShoonyaSession};
+  }
+
+  if (!creds.hasQuickAuthCreds) {
+    return {
+      ok: false,
+      error: `Shoonya OAuth login required for ${creds.vc}. Click "Shoonya OAuth Login" in the dashboard to generate today's 24h access token.`,
+    };
+  }
+
+  let authAttempt = await attemptQuickAuth(creds, creds.vc);
+  const defaultSelfVc = `${creds.uid}_U`;
+  if (
+    !authAttempt.ok &&
+    authAttempt.error.toLowerCase().includes('vendor') &&
+    creds.vc !== defaultSelfVc
+  ) {
+    authAttempt = await attemptQuickAuth(creds, defaultSelfVc);
+  }
+
+  if (!authAttempt.ok) {
+    if (authAttempt.error.toLowerCase().includes('vendor')) {
+      return {
+        ok: false,
+        error: `${authAttempt.error} — Shoonya PRISM API keys (Client ID: ${creds.vc}) ab OAuth flow use karte hain. Dashboard me "Shoonya OAuth Login" par click karke ?code=... authorize karein.`,
+      };
+    }
+    return authAttempt;
+  }
+
+  const session: ShoonyaSessionAuth = {
     cacheKey,
-    token: loginJson.susertoken,
+    token: authAttempt.token,
+    authMode: 'JKEY',
+    uid: creds.uid,
+    actid: creds.uid,
     expiresAt: Date.now() + 2 * 60 * 60 * 1000,
   };
-  return {ok: true, token: loginJson.susertoken};
+  cachedShoonyaSession = session;
+  return {ok: true, session};
 }
 
 app.get('/api/broker/shoonya/status', (_req, res) => {
   const creds = getShoonyaCredentials();
-  const missingFields = [
-    'SHOONYA_USER_ID',
-    'SHOONYA_PASSWORD',
-    'SHOONYA_TOTP_OR_DOB',
-    'SHOONYA_VENDOR_CODE',
-    'SHOONYA_API_KEY',
-  ].filter((key) => !(process.env[key]?.trim()));
-  const maskedUserId = creds
-    ? `${creds.uid.slice(0, 2)}***${creds.uid.slice(-2)}`
+  const cacheKey = creds ? `${creds.uid}|${creds.vc}|${creds.apiKey}` : '';
+  const hasCachedSession = Boolean(
+    creds &&
+      (creds.accessToken ||
+        (cachedShoonyaSession &&
+          cachedShoonyaSession.cacheKey === cacheKey &&
+          cachedShoonyaSession.expiresAt > Date.now())),
+  );
+  const oauthUrl = creds
+    ? `${SHOONYA_OAUTH_BASE}?client_id=${encodeURIComponent(creds.vc)}`
     : null;
+  const missingFields = creds
+    ? []
+    : ['SHOONYA_USER_ID (or SHOONYA_CLIENT_ID)', 'SHOONYA_API_KEY'];
+  const maskedUserId = creds
+    ? `${creds.uid.slice(0, 2)}***${creds.uid.slice(-2)} (${creds.vc})`
+    : null;
+
   res.json({
     broker: 'Shoonya (Finvasia)',
     configured: creds !== null,
     mode: creds ? 'LIVE_READY' : 'PAPER_ONLY',
+    sessionActive: hasCachedSession,
+    oauthUrl,
+    clientId: creds?.vc ?? null,
     maskedUserId,
     missingFields,
+  });
+});
+
+app.get('/api/broker/shoonya/oauth/url', (_req, res) => {
+  const creds = getShoonyaCredentials();
+  if (!creds) {
+    res.status(400).json({
+      error: 'Set SHOONYA_USER_ID / SHOONYA_CLIENT_ID (e.g. FA12345_U) and SHOONYA_API_KEY in .env first.',
+    });
+    return;
+  }
+  res.json({
+    clientId: creds.vc,
+    loginUrl: `${SHOONYA_OAUTH_BASE}?client_id=${encodeURIComponent(creds.vc)}`,
+  });
+});
+
+app.get('/api/broker/shoonya/oauth/callback', async (req, res) => {
+  const creds = getShoonyaCredentials();
+  const code = typeof req.query['code'] === 'string' ? req.query['code'] : '';
+  if (!creds || !code) {
+    const msg = !creds
+      ? 'Shoonya API keys not configured in .env.'
+      : 'Missing OAuth code query parameter from Shoonya.';
+    res.redirect(`/?shoonya_oauth=error&shoonya_msg=${encodeURIComponent(msg)}`);
+    return;
+  }
+
+  const exchanged = await exchangeShoonyaOAuthCode(creds, code);
+  if (!exchanged.ok) {
+    res.redirect(`/?shoonya_oauth=error&shoonya_msg=${encodeURIComponent(exchanged.error)}`);
+    return;
+  }
+  res.redirect('/?shoonya_oauth=ok');
+});
+
+app.post('/api/broker/shoonya/oauth/exchange', async (req, res) => {
+  const verifiedUid = await verifyFirebaseBearerToken(req.headers.authorization);
+  if (!verifiedUid) {
+    res.status(401).json({error: 'Sign in with Google before connecting Shoonya OAuth.'});
+    return;
+  }
+
+  const creds = getShoonyaCredentials();
+  if (!creds) {
+    res.status(400).json({
+      error: 'Set SHOONYA_USER_ID (or SHOONYA_CLIENT_ID) and SHOONYA_API_KEY in .env first.',
+    });
+    return;
+  }
+
+  const rawCode = typeof req.body?.code === 'string' ? req.body.code : '';
+  const exchanged = await exchangeShoonyaOAuthCode(creds, rawCode);
+  if (!exchanged.ok) {
+    res.status(400).json({ok: false, error: exchanged.error});
+    return;
+  }
+
+  res.json({
+    ok: true,
+    uid: exchanged.session.uid,
+    message: `Shoonya OAuth connected for ${exchanged.session.uid}. Session active for today.`,
   });
 });
 
@@ -1677,22 +1945,23 @@ app.get('/api/broker/shoonya/capital', async (req, res) => {
 
     let limitsResult = await postShoonyaEndpoint<ShoonyaLimitsResp>(
       'Limits',
-      {uid: creds.uid, actid: creds.uid},
-      authResult.token,
+      {uid: authResult.session.uid, actid: authResult.session.actid},
+      {token: authResult.session.token, mode: authResult.session.authMode},
     );
 
     if (
       limitsResult.ok &&
       limitsResult.data.stat !== 'Ok' &&
-      (limitsResult.data.emsg ?? '').toLowerCase().includes('session')
+      (limitsResult.data.emsg ?? '').toLowerCase().includes('session') &&
+      creds.hasQuickAuthCreds
     ) {
       cachedShoonyaSession = null;
       authResult = await loginShoonyaSession(creds, true);
       if (authResult.ok) {
         limitsResult = await postShoonyaEndpoint<ShoonyaLimitsResp>(
           'Limits',
-          {uid: creds.uid, actid: creds.uid},
-          authResult.token,
+          {uid: authResult.session.uid, actid: authResult.session.actid},
+          {token: authResult.session.token, mode: authResult.session.authMode},
         );
       }
     }
@@ -1800,8 +2069,8 @@ app.post('/api/broker/shoonya/order', async (req, res) => {
     }
 
     const orderPayload = {
-      uid: creds.uid,
-      actid: creds.uid,
+      uid: authResult.session.uid,
+      actid: authResult.session.actid,
       exch: exchange,
       tsym: isExpiryOption ? symbol : toShoonyaTradingSymbol(symbol, exchange as 'NSE' | 'BSE'),
       qty: String(quantity),
@@ -1821,13 +2090,14 @@ app.post('/api/broker/shoonya/order', async (req, res) => {
     let orderResult = await postShoonyaEndpoint<ShoonyaOrderResp>(
       'PlaceOrder',
       orderPayload,
-      authResult.token,
+      {token: authResult.session.token, mode: authResult.session.authMode},
     );
 
     if (
       orderResult.ok &&
       orderResult.data.stat !== 'Ok' &&
-      (orderResult.data.emsg ?? '').toLowerCase().includes('session')
+      (orderResult.data.emsg ?? '').toLowerCase().includes('session') &&
+      creds.hasQuickAuthCreds
     ) {
       cachedShoonyaSession = null;
       authResult = await loginShoonyaSession(creds, true);
@@ -1835,7 +2105,7 @@ app.post('/api/broker/shoonya/order', async (req, res) => {
         orderResult = await postShoonyaEndpoint<ShoonyaOrderResp>(
           'PlaceOrder',
           orderPayload,
-          authResult.token,
+          {token: authResult.session.token, mode: authResult.session.authMode},
         );
       }
     }

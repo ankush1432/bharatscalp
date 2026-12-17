@@ -55,16 +55,24 @@ export class ScalpingEngineService {
   readonly lastBotActionMessage = signal<string>(
     'Select Paper or Live Mode, verify live NSE/BSE feed, then press Start Auto-Bot to monitor setups.',
   );
+  readonly exchangingShoonyaOAuth = signal<boolean>(false);
+  readonly pendingOAuthCode = signal<string | null>(null);
   readonly shoonyaStatus = signal<{
     broker: string;
     configured: boolean;
     mode: 'LIVE_READY' | 'PAPER_ONLY';
+    sessionActive?: boolean;
+    oauthUrl?: string | null;
+    clientId?: string | null;
     maskedUserId: string | null;
     missingFields?: string[];
   }>({
     broker: 'Shoonya (Finvasia)',
     configured: false,
     mode: 'PAPER_ONLY',
+    sessionActive: false,
+    oauthUrl: null,
+    clientId: null,
     maskedUserId: null,
     missingFields: [],
   });
@@ -391,6 +399,7 @@ export class ScalpingEngineService {
   constructor() {
     if (this.isBrowser) {
       this.restoreLocalState();
+      this.handleShoonyaOAuthRedirectParams();
       void this.refreshMarketFeed();
       void this.refreshMarketNews();
       void this.refreshBrokerStatus();
@@ -515,11 +524,20 @@ export class ScalpingEngineService {
           broker: string;
           configured: boolean;
           mode: 'LIVE_READY' | 'PAPER_ONLY';
+          sessionActive?: boolean;
+          oauthUrl?: string | null;
+          clientId?: string | null;
           maskedUserId: string | null;
           missingFields?: string[];
         }>(this.apiUrl('/api/broker/shoonya/status')),
       );
       this.shoonyaStatus.set(status);
+      const pending = this.pendingOAuthCode();
+      if (status.configured && pending && this.fb.isAuthenticated()) {
+        this.pendingOAuthCode.set(null);
+        await this.exchangeShoonyaOAuthCode(pending);
+        return;
+      }
       if (status.configured) {
         if (this.fb.isAuthenticated()) {
           await this.syncCapitalFromBroker();
@@ -538,10 +556,82 @@ export class ScalpingEngineService {
         broker: 'Shoonya (Finvasia)',
         configured: false,
         mode: 'PAPER_ONLY',
+        sessionActive: false,
+        oauthUrl: null,
+        clientId: null,
         maskedUserId: null,
         missingFields: [],
       });
       this.brokerCapitalMessage.set(this.extractHttpError(err, 'Shoonya Status Bridge'));
+    }
+  }
+
+  private handleShoonyaOAuthRedirectParams(): void {
+    if (!this.isBrowser) return;
+    try {
+      const url = new URL(window.location.href);
+      const code = url.searchParams.get('code')?.trim() ?? '';
+      const oauthFlag = url.searchParams.get('shoonya_oauth');
+      const oauthMsg = url.searchParams.get('shoonya_msg');
+      let modified = false;
+
+      if (code) {
+        this.pendingOAuthCode.set(code);
+        this.brokerCapitalMessage.set(
+          'Shoonya OAuth ?code=... detected! Sign in with Google (or wait a moment) to complete token exchange.',
+        );
+        url.searchParams.delete('code');
+        modified = true;
+      }
+      if (oauthFlag === 'ok') {
+        this.brokerCapitalMessage.set('Shoonya OAuth connected! Syncing live capital...');
+        url.searchParams.delete('shoonya_oauth');
+        modified = true;
+      } else if (oauthFlag === 'error') {
+        this.brokerCapitalMessage.set(oauthMsg ?? 'Shoonya OAuth authorization failed.');
+        url.searchParams.delete('shoonya_oauth');
+        url.searchParams.delete('shoonya_msg');
+        modified = true;
+      }
+
+      if (modified) {
+        window.history.replaceState({}, document.title, url.pathname + (url.search || '') + url.hash);
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+
+  async exchangeShoonyaOAuthCode(codeOrUrl: string): Promise<void> {
+    const cleaned = codeOrUrl.trim();
+    if (!cleaned || this.exchangingShoonyaOAuth()) return;
+
+    const token = await this.fb.getIdToken();
+    if (!token) {
+      this.pendingOAuthCode.set(cleaned);
+      this.brokerCapitalMessage.set(
+        'Sign in with Google first to authorize Shoonya OAuth token exchange.',
+      );
+      return;
+    }
+
+    this.exchangingShoonyaOAuth.set(true);
+    this.brokerCapitalMessage.set(null);
+    try {
+      const resp = await firstValueFrom(
+        this.http.post<{ok: boolean; uid?: string; message?: string; error?: string}>(
+          this.apiUrl('/api/broker/shoonya/oauth/exchange'),
+          {code: cleaned},
+          {headers: new HttpHeaders({Authorization: `Bearer ${token}`})},
+        ),
+      );
+      this.pendingOAuthCode.set(null);
+      this.brokerCapitalMessage.set(resp.message ?? 'Shoonya OAuth connected.');
+      await this.refreshBrokerStatus();
+    } catch (err) {
+      this.brokerCapitalMessage.set(this.extractHttpError(err, 'Shoonya OAuth Exchange'));
+    } finally {
+      this.exchangingShoonyaOAuth.set(false);
     }
   }
 

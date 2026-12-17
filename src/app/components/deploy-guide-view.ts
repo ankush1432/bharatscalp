@@ -53,6 +53,21 @@ interface DeployStep {
 
         <pre class="overflow-x-auto rounded-lg bg-slate-900 p-4 font-mono text-xs text-slate-100 leading-relaxed"><code>{{ shoonyaEnvSnippet }}</code></pre>
 
+        <div class="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 space-y-1.5 leading-relaxed">
+          <div>
+            <strong>Shoonya Portal me IP Address &amp; URL kya daalein?</strong> Firebase Hosting (<code class="font-mono">bharatscalp-live.web.app</code>) sirf static frontend hai — iska koi fixed API IP nahi hota. Shoonya me uss <strong>backend server ka public IPv4</strong> whitelist karna hota hai jahan <code class="font-mono">src/server.ts</code> chal raha ho:
+          </div>
+          <div>
+            • <strong>Local Mac (<code class="font-mono">localhost:3000</code>):</strong> Terminal me <code class="font-mono">curl -4 ifconfig.me</code> run karein aur jo public IPv4 mile woh Shoonya Primary IP me daalein (URL: <code class="font-mono">http://localhost:3000</code> ya <code class="font-mono">https://bharatscalp-live.web.app</code>).
+          </div>
+          <div>
+            • <strong>24/7 Cloud Hosting:</strong> Backend ko Static IPv4 wale VPS ya Google Cloud Run + Cloud NAT Static IP par host karke uska IPv4 whitelist karein.
+          </div>
+          <div>
+            • <strong>Client ID vs User ID (OAuth):</strong> Agar Shoonya PRISM ne aapko <code class="font-mono">Client ID = FA12345_U</code> aur <code class="font-mono">Secret Code</code> diya hai, toh sirf <code class="font-mono">SHOONYA_CLIENT_ID=FA12345_U</code> aur <code class="font-mono">SHOONYA_API_KEY=Secret_Code</code> kaafi hain — fir Dashboard me <strong>Shoonya OAuth Login</strong> button se daily token generate karein (Redirect URL: <code class="font-mono">http://localhost:3000/api/broker/shoonya/oauth/callback</code> ya <code class="font-mono">http://localhost:3000</code>).
+          </div>
+        </div>
+
         <div class="text-xs text-slate-500">
           Note: Shoonya login ke liye Google Login se app me signed-in hona zaroori hai taaki sirf aap hi apne server route (<code class="font-mono">/api/broker/shoonya/order</code>) par order bhej sakein.
         </div>
@@ -90,12 +105,12 @@ export class DeployGuideView {
   readonly copiedStep = signal<string | null>(null);
 
   readonly shoonyaEnvSnippet = [
-    'SHOONYA_USER_ID=FA123456',
-    'SHOONYA_PASSWORD=your_shoonya_password',
-    'SHOONYA_TOTP_OR_DOB=your_totp_or_dob',
-    'SHOONYA_VENDOR_CODE=FA123456_U',
-    'SHOONYA_API_KEY=your_shoonya_api_secret_key',
-    'SHOONYA_IMEI=abc1234',
+    'SHOONYA_USER_ID=FA12345',
+    'SHOONYA_CLIENT_ID=FA12345_U',
+    'SHOONYA_API_KEY=your_shoonya_secret_code',
+    '# Optional (only if using legacy QuickAuth instead of OAuth):',
+    '# SHOONYA_PASSWORD=your_shoonya_password',
+    '# SHOONYA_TOTP_OR_DOB=your_totp_or_dob',
   ].join('\n');
 
   readonly steps: DeployStep[] = [

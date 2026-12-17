@@ -1129,6 +1129,17 @@ import {TradingViewChart} from './tradingview-chart';
               </form>
 
               <div class="flex flex-wrap items-center gap-4">
+                @if (engine.shoonyaStatus().oauthUrl; as oauthUrl) {
+                  <a
+                    [href]="oauthUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-800 transition-colors whitespace-nowrap"
+                  >
+                    <mat-icon class="!text-[14px] !w-3.5 !h-3.5">login</mat-icon>
+                    <span>{{ engine.shoonyaStatus().sessionActive ? 'Reconnect Shoonya OAuth' : 'Shoonya OAuth Login' }}</span>
+                  </a>
+                }
                 <button
                   type="button"
                   (click)="engine.syncCapitalFromBroker()"
@@ -1152,6 +1163,33 @@ import {TradingViewChart} from './tradingview-chart';
                   Secrets &amp; Hosting Guide
                 </button>
               </div>
+
+              @if (engine.shoonyaStatus().configured) {
+                <form [formGroup]="shoonyaOAuthForm" (ngSubmit)="submitShoonyaOAuthCode()" class="space-y-1.5 pt-1">
+                  <label
+                    for="shoonya-oauth-code-input"
+                    class="block text-[11px] font-medium text-slate-600"
+                  >
+                    Paste Shoonya Redirect URL or <code class="font-mono">?code=...</code> (after OAuth login)
+                  </label>
+                  <div class="flex items-center gap-2">
+                    <input
+                      id="shoonya-oauth-code-input"
+                      type="text"
+                      formControlName="code"
+                      placeholder="http://localhost:3000/?code=... or code value"
+                      class="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      [disabled]="shoonyaOAuthForm.invalid || engine.exchangingShoonyaOAuth()"
+                      class="rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {{ engine.exchangingShoonyaOAuth() ? 'Connecting...' : 'Connect OAuth' }}
+                    </button>
+                  </div>
+                </form>
+              }
             </div>
           </section>
 
@@ -1331,6 +1369,13 @@ export class DashboardView {
     url: new FormControl<string>('', {nonNullable: true}),
   });
 
+  readonly shoonyaOAuthForm = new FormGroup({
+    code: new FormControl<string>('', {
+      nonNullable: true,
+      validators: [Validators.required, Validators.minLength(4)],
+    }),
+  });
+
   readonly visibleScannerQuotes = computed(() => {
     const exch = this.scannerExchange();
     return this.engine.rankedSetups().filter((item) => exch === 'ALL' || item.quote.exchange === exch);
@@ -1400,6 +1445,13 @@ export class DashboardView {
   async usePresetBackend(url: string): Promise<void> {
     this.backendUrlForm.patchValue({url}, {emitEvent: false});
     await this.engine.setBackendBaseUrl(url);
+  }
+
+  async submitShoonyaOAuthCode(): Promise<void> {
+    if (this.shoonyaOAuthForm.invalid) return;
+    const raw = this.shoonyaOAuthForm.controls.code.getRawValue();
+    await this.engine.exchangeShoonyaOAuthCode(raw);
+    this.shoonyaOAuthForm.reset();
   }
 
   getStrategyTopMatch(strategyId: string): {symbol: string; direction: string; score: number} | null {
